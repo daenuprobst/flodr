@@ -25,7 +25,7 @@ from .data import (
 )
 from .heat import heat_coordinates, heat_rotation
 from .model import ENERGY_GRID
-from .train import TrainConfig, default_device, raw_recipe, train_flodr
+from .train import TrainConfig, default_device, on_gpu, raw_recipe, train_flodr
 
 # in this size range the heaviest quarter of the fuzzy graph keeps more neighbours
 PRUNE_KEEP = 0.25
@@ -235,8 +235,8 @@ class FloDR(ClassNamePrefixFeaturesOutMixin, TransformerMixin, BaseEstimator):
     def __sklearn_tags__(self):
         tags = super().__sklearn_tags__()
         tags.transformer_tags.preserves_dtype = ["float32"]
-        # the compiled CUDA step is not bitwise reproducible
-        tags.non_deterministic = str(self.device or default_device()).startswith("cuda")
+        # the compiled CUDA step is not bitwise reproducible, nor are MPS's scatters
+        tags.non_deterministic = on_gpu(self.device or default_device())
 
         return tags
 
@@ -249,13 +249,17 @@ class FloDR(ClassNamePrefixFeaturesOutMixin, TransformerMixin, BaseEstimator):
 
         return state
 
-    # a model fitted on CUDA moves to the GPU while it is unpickled, when there is one
+    # a model fitted on a GPU (CUDA or MPS) moves back to it while it is unpickled, when there
+    # is one
     def __setstate__(self, state):
         super().__setstate__(state)
 
-        cuda = str(self._device).startswith("cuda") if "flow_" in state else False
+        dev = str(self._device) if "flow_" in state else "cpu"
+        there = (dev.startswith("cuda") and torch.cuda.is_available()) or (
+            dev.startswith("mps") and torch.backends.mps.is_available()
+        )
 
-        if cuda and torch.cuda.is_available():
+        if there:
             _flow_to(self.flow_, self._device)
 
     @staticmethod
@@ -482,7 +486,7 @@ class FloDR(ClassNamePrefixFeaturesOutMixin, TransformerMixin, BaseEstimator):
         self.step_mode_ = getattr(flow, "_step_mode", "eager")
         bad = int((~np.isfinite(self.embedding_)).any(1).sum())
 
-        # CUDA fits vary between runs, so a refit at the same seed can succeed
+        # GPU fits vary between runs, so a refit at the same seed can succeed
         if bad:
             warnings.warn(
                 f"the fit returned non-finite coordinates for {bad} of {len(X)} points; "

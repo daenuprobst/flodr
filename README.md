@@ -10,7 +10,8 @@ the scikit-learn estimator interface, like UMAP.
 
 ## Installation
 
-Python 3.11 or newer. Training uses the GPU when PyTorch sees one.
+Python 3.11 or newer. Training uses the CUDA GPU when PyTorch sees one; on an Apple silicon Mac,
+`FloDR(device="mps")` trains on its GPU.
 
 ```bash
 pip install flodr
@@ -51,7 +52,7 @@ viz.plot_audit(res, axes=ax[2], show_labels=False)
 | `max_iter` | `None` | training steps, 6,400 by default |
 | `fast` | `False` | a quarter of the steps on two of the four coupling layers: about four times faster on large data, with fewer neighbours kept there |
 | `random_state` | `0` | seed |
-| `device` | `None` | the GPU when there is one |
+| `device` | `None` | the CUDA GPU when there is one, otherwise the CPU; `"mps"` for the GPU of an Apple silicon Mac |
 
 `examples/quickstart.ipynb` runs these calls on Fashion-MNIST.
 

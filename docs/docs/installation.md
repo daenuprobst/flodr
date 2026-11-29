@@ -25,6 +25,10 @@ flodr.default_device()  # "cuda" when PyTorch sees a GPU, otherwise "cpu"
 
 FloDR runs on the CPU as well, several times slower.
 
+On an Apple silicon Mac, `FloDR(device="mps")` trains on the Mac's GPU through PyTorch's Metal backend. It is
+not picked by default. The nearest-neighbour search stays on the CPU there, and the fit takes the same eager
+single-precision step as on the CPU, so two fits at one seed agree closely but not bit for bit.
+
 ## From source
 
 For development, clone the repository and install it with its locked dependencies and the test tools.
