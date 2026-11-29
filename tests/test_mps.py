@@ -91,4 +91,5 @@ def test_keeps_what_the_cpu_fit_keeps():
     X = blobs(N, 40, k=6, seed=1)
     on_mps = recall(X, short(max_iter=400).fit(X).embedding_)
     on_cpu = recall(X, short("cpu", max_iter=400).fit(X).embedding_)
-    assert on_mps > on_cpu - 0.05, (on_mps, on_cpu)
+    # over six data seeds, two MPS fits each (M3 Ultra), the gap stayed within 0.01
+    assert on_mps > on_cpu - 0.02, (on_mps, on_cpu)
