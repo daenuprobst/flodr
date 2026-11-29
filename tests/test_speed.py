@@ -454,7 +454,11 @@ def test_fit_restores_threads_and_determinism(monkeypatch):
     monkeypatch.setenv("OMP_NUM_THREADS", "1")
     assert ft.default_threads() == 1
     monkeypatch.delenv("OMP_NUM_THREADS")
-    assert ft.default_threads() <= len(os.sched_getaffinity(0))
+    # macOS has no affinity call; there the CPU count bounds it, as in default_threads
+    if hasattr(os, "sched_getaffinity"):
+        assert ft.default_threads() <= len(os.sched_getaffinity(0))
+    else:
+        assert ft.default_threads() <= os.cpu_count()
 
 
 def test_cpu_knn_unchanged():
