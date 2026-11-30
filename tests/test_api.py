@@ -338,6 +338,18 @@ def test_density_term(edge_batch):
     assert radius_corr(2.0) > radius_corr(0.0) + 0.01
 
 
+# dist_chunk only splits the gathers of the input distances, so the fit stays the same
+@pytest.mark.parametrize("edge_batch", [0, 512], ids=["full", "batched"])
+def test_dist_chunk_keeps_the_fit(edge_batch):
+    X, _ = blobs(400, 20)
+
+    def fit(chunk):
+        adv = {"edge_batch": edge_batch, "dist_chunk": chunk}
+        return short(advanced=adv).fit_transform(X)
+
+    np.testing.assert_array_equal(fit(97), fit(0))
+
+
 def test_three_components():
     X, _ = blobs(300, 20)
     m = short(n_components=3).fit(X)

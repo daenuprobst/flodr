@@ -502,6 +502,9 @@ class TrainConfig:
     stress_ordinal: int = 1
     # "euclid" | "jaccard" (needs stress_X in {0, 1})
     stress_metric: str = "euclid"
+    # >0 gathers the input distances of sampled pairs this many pairs at a time: the same
+    # distances in less memory, for wide inputs on large data (0 = all pairs at once)
+    dist_chunk: int = 0
     w_nll: float = 0.5
     # keep recon from reshaping the layout
     recon_detach: bool = True
@@ -804,7 +807,7 @@ def _train_flodr(Xp, ei, ej, cfg, rng, return_model, w, stress_X, progress, nois
         # as bytes: the intersection is the same count, read from a quarter of the memory
         x_stress = x_stress.to(torch.uint8)
 
-    def _lh(row_a, row_b):
+    def _lh_rows(row_a, row_b):
         if cfg.stress_metric == "jaccard":
             inter = (x_stress[row_a] & x_stress[row_b]).sum(1)
             union = (row_sums[row_a] + row_sums[row_b] - inter).clamp_min(1.0)
@@ -812,6 +815,21 @@ def _train_flodr(Xp, ei, ej, cfg, rng, return_model, w, stress_X, progress, nois
 
         return 0.5 * torch.log(
             ((x_stress[row_a] - x_stress[row_b]) ** 2).sum(1).clamp_min(1e-12)
+        )
+
+    # a step's pairs gather two rows of the input each, which for a million points of 500
+    # columns is about 3 GB at once; dist_chunk caps that
+    def _lh(row_a, row_b):
+        c = cfg.dist_chunk
+
+        if c <= 0 or len(row_a) <= c:
+            return _lh_rows(row_a, row_b)
+
+        return torch.cat(
+            [
+                _lh_rows(row_a[s : s + c], row_b[s : s + c])
+                for s in range(0, len(row_a), c)
+            ]
         )
 
     def _local(Y, head, tail, w_edge, d2_edge, neg_a, neg_b, wts):

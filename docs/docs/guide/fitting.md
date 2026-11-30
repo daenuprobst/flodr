@@ -37,7 +37,8 @@ same recall@15 (0.27) the distance order lifts CPD, the rank correlation of inpu
 Pass the representation in which distances should be read, as for UMAP: for single-cell data, 50 standardised
 principal components or an integrated latent such as scVI, unscaled. Binary inputs (fingerprints) use Jaccard
 distances. Inputs with fewer than 30 columns are padded with noise columns to 30; new points get zeros there.
-Reduce inputs with thousands of columns first.
+Reduce inputs with thousands of columns first; for hundreds of columns on large data, see
+[Wide inputs on large data](#wide-inputs-on-large-data).
 
 ## Fast fits
 
@@ -49,6 +50,13 @@ a recall@15 of 0.168 instead of 0.187 at a CPD of 0.814 instead of 0.836. The fl
 `transform` places new points less precisely on some inputs: of a new MNIST digit's 15 nearest fitted digits, 7 %
 instead of 14 % are also its nearest on the map (bone marrow: 7.0 % instead of 7.6 %). `max_iter` and `advanced`
 still override the two settings.
+
+## Wide inputs on large data
+
+Each training step ranks the input distances of random pairs of its points and gathers the two input rows of every
+pair at once. For a million points with 500 columns, one such gather takes about 3 GB of GPU memory.
+`advanced={"dist_chunk": 131072}` gathers 131,072 pairs at a time instead, about 260 MB at 500 columns. The
+distances are the same, and on the CPU so is the fit. It is off by default, as inputs of 50 columns do not need it.
 
 ## Density preservation
 
