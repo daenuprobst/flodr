@@ -10,7 +10,7 @@ python examples/paul15.py
 [`examples/paul15.py`](https://github.com/daenuprobst/flodr/blob/main/examples/paul15.py) fits FloDR to 2,184 of the
 2,730 mouse bone marrow progenitors of Paul et al. (2015), as the 50 principal components of the 1,000 most variable
 genes, and keeps the other 546 to calibrate and test. It loads the data through scanpy and takes a few minutes with
-a GPU.
+a CUDA GPU.
 
 ```
 w = 0: recall 0.278, CPD 0.577

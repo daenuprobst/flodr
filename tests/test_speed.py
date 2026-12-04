@@ -22,6 +22,10 @@ from flodr.model import Flow, FourierShift
 
 GPU = pytest.mark.skipif(not torch.cuda.is_available(), reason="no GPU")
 DEVICES = ["cpu", pytest.param("cuda", marks=GPU)]
+MPS = pytest.mark.skipif(not torch.backends.mps.is_available(), reason="no MPS device")
+# the optimiser guards and the couplings run on MPS as well; the GPU kNN re-ranks in float64,
+# which MPS does not have
+FLOW_DEVICES = DEVICES + [pytest.param("mps", marks=MPS)]
 
 
 def blobs(n, d, k=4, seed=0):
@@ -57,7 +61,7 @@ def same(a, b):
     return len(a) == len(b) and all(torch.equal(x.cpu(), y.cpu()) for x, y in zip(a, b))
 
 
-@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("device", FLOW_DEVICES)
 def test_muon_guard_is_bitwise(device):
     torch.set_num_threads(2)
     pa, pb = params(device), params(device)
@@ -77,7 +81,7 @@ def test_muon_guard_is_bitwise(device):
     assert same(before, snapshot(b, pb))
 
 
-@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("device", FLOW_DEVICES)
 def test_guarded_adam_skips_exactly(device):
     # a skipped step is as if it never happened: the next steps match an Adam that never saw it,
     # step count included, whether the count lives on the host (wound back a step late) or not
@@ -248,7 +252,7 @@ def wide_flow(d=60, seed=0):
     return flow
 
 
-@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("device", FLOW_DEVICES)
 def test_slim_head_is_the_same_map(device):
     # a coupling that computes only the outputs it reads returns the map, the log-determinant, the
     # inverse and the gradients of one that computes all of them, to float rounding; the unread rows
@@ -450,7 +454,11 @@ def test_fit_restores_threads_and_determinism(monkeypatch):
     monkeypatch.setenv("OMP_NUM_THREADS", "1")
     assert ft.default_threads() == 1
     monkeypatch.delenv("OMP_NUM_THREADS")
-    assert ft.default_threads() <= len(os.sched_getaffinity(0))
+    # macOS has no affinity call; there the CPU count bounds it, as in default_threads
+    if hasattr(os, "sched_getaffinity"):
+        assert ft.default_threads() <= len(os.sched_getaffinity(0))
+    else:
+        assert ft.default_threads() <= os.cpu_count()
 
 
 def test_cpu_knn_unchanged():

@@ -32,4 +32,5 @@ viz.plot_ranks([cert["fibre"]["ranks"], cert["map"]["ranks"]], ax=ax[1])
 viz.save(fig, "flodr.pdf")
 ```
 
-Fitting uses the GPU when PyTorch sees one. `examples/quickstart.ipynb` runs these calls on Fashion-MNIST.
+Fitting uses a CUDA GPU when PyTorch sees one; on an Apple silicon Mac, see [Installation](installation.md#gpu).
+`examples/quickstart.ipynb` runs these calls on Fashion-MNIST.

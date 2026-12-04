@@ -1,3 +1,4 @@
+import contextlib
 import functools
 import math
 import os
@@ -38,6 +39,27 @@ def _cpu_list(text):
 @functools.lru_cache(maxsize=1)
 def default_device() -> str:
     return "cuda" if torch.cuda.is_available() else "cpu"
+
+
+def on_gpu(device) -> bool:
+    # CUDA, or Apple's Metal backend (MPS): the fit's arithmetic leaves the CPU
+    return str(device).startswith(("cuda", "mps"))
+
+
+# device types whose edge-batched step takes fp16 hidden layers (half_edges="fp16"), and
+# those whose couplings skip the outputs they do not read (slim_head); MPS runs the plain
+# fp32 step
+HALF_DEVICES = ("cuda",)
+SLIM_DEVICES = ("cuda",)
+
+
+def _autocast(dev, **kw):
+    # no half-precision path runs on MPS unless HALF_DEVICES names it, and older torch has
+    # no autocast there at all
+    if dev.type == "mps" and not kw.get("enabled", True):
+        return contextlib.nullcontext()
+
+    return torch.autocast(dev.type, **kw)
 
 
 @functools.lru_cache(maxsize=8)
@@ -592,7 +614,7 @@ class TrainConfig:
 def raw_recipe(seed=0, threads=None, **overrides):
     dev = str(overrides.get("device") or default_device())
     if threads is None:
-        threads = 0 if dev.startswith("cuda") else default_threads()
+        threads = 0 if on_gpu(dev) else default_threads()
 
     kw = dict(
         seed=seed,
@@ -1138,7 +1160,7 @@ def _train_flodr(Xp, ei, ej, cfg, rng, return_model, w, stress_X, progress, nois
         eb_size = min(cfg.edge_batch, n_edges) if cfg.edge_batch else 0
 
     # on the GPU a coupling computes only the outputs it reads once enough are skipped
-    if dev.type == "cuda":
+    if dev.type in SLIM_DEVICES:
         pts = min(n, 2 * eb_size) if eb_size else n
 
         for layer in flow.layers:
@@ -1197,7 +1219,7 @@ def _train_flodr(Xp, ei, ej, cfg, rng, return_model, w, stress_X, progress, nois
             0, n, (size,), device=dev, dtype=torch.int32, generator=gen
         )
 
-    fp16 = cfg.half_edges == "fp16" and dev.type == "cuda"
+    fp16 = cfg.half_edges == "fp16" and dev.type in HALF_DEVICES
     half_dtype = torch.float16 if fp16 else torch.bfloat16
     half_on = fp16 or (cfg.half_edges == "bf16" and cfg.bf16)
     Coupling.fp32_head = half_on and bool(eb_size)
@@ -1460,7 +1482,7 @@ def _train_flodr(Xp, ei, ej, cfg, rng, return_model, w, stress_X, progress, nois
 
         if eb_size:
             edge_idx = torch.randint(0, n_edges, (eb_size,), device=dev, generator=gen)
-            with torch.autocast(dev.type, dtype=half_dtype, enabled=half_on):
+            with _autocast(dev, dtype=half_dtype, enabled=half_on):
                 loss = step_edge_batch(edge_idx, keep, ramp)
         else:
             neg_a, neg_b = _ri(cfg.neg * n_edges), _ri(cfg.neg * n_edges)
@@ -1482,7 +1504,7 @@ def _train_flodr(Xp, ei, ej, cfg, rng, return_model, w, stress_X, progress, nois
             else:
                 str_a = str_b = str_c = str_d = neg_a[:1]
 
-            with torch.autocast(dev.type, dtype=torch.bfloat16, enabled=cfg.bf16):
+            with _autocast(dev, dtype=torch.bfloat16, enabled=cfg.bf16):
                 loss = step(
                     neg_a,
                     neg_b,
