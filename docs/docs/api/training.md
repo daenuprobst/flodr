@@ -62,7 +62,7 @@ flodr.preprocess
 |---|---|
 | `raw_coords` | the PCA whitening, with its forward and inverse maps |
 | `fuzzy_knn_graph` | the fuzzy neighbour graph used for training |
-| `knn_search` | nearest neighbours of every point, exact on the GPU |
+| `knn_search` | nearest neighbours of every point, exact on a CUDA GPU |
 | `global_pairs` | random pairs for the global terms |
 | `find_ab` | the parameters of the layout kernel |
 | `preprocess` | PCA to at most `n_components` components scaled to unit variance, optionally with its inverse and transform |
@@ -77,6 +77,6 @@ flodr.perf_cores
 
 | Function | Description |
 |---|---|
-| `default_device` | `"cuda"` when PyTorch sees a GPU, otherwise `"cpu"` |
+| `default_device` | `"cuda"` when PyTorch sees a CUDA GPU, otherwise `"cpu"` |
 | `native_bf16` | whether the device computes in bfloat16 natively |
 | `perf_cores` | the number of performance cores, which FloDR uses on the CPU |

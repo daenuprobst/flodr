@@ -12,7 +12,7 @@ FloDR without the distance order (`w=0`), UMAP, openTSNE and PCA to two data set
 marrow cells of paul15 and 10,000 Fashion-MNIST images, both as 50 standardised principal components. It scores each
 map by the share of the 15 nearest input neighbours of a point that stay among its 15 nearest on the map (recall@15,
 local structure) and by the rank correlation of input and map distances over 500,000 random pairs (CPD, global
-structure). It takes about fifteen minutes with a GPU.
+structure). It takes about fifteen minutes with a CUDA GPU.
 
 ![recall@15 against CPD for five methods on paul15 and Fashion-MNIST](../images/frontier.png)
 

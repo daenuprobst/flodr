@@ -28,7 +28,7 @@ same recall@15 (0.27) the distance order lifts CPD, the rank correlation of inpu
 | `max_iter` | `None` | training steps, 6,400 by default; the step size scales with it |
 | `fast` | `False` | a quarter of the steps on two of the four coupling layers, see [Fast fits](#fast-fits) |
 | `random_state` | `0` | seed; `None` draws one |
-| `device` | `None` | the GPU when PyTorch sees one, else the CPU |
+| `device` | `None` | the CUDA GPU when there is one, otherwise the CPU; `"mps"` for the GPU of an Apple silicon Mac |
 | `verbose` | `True` | progress bar |
 | `advanced` | `None` | dict of [`TrainConfig`](../api/training.md) overrides, e.g. `{"pad": 0}` |
 
@@ -70,4 +70,5 @@ setting (0.88 and 0.156).
 
 On the CPU a seed reproduces a fit exactly. On CUDA the compiled half-precision training step is about twice as fast
 but not bitwise reproducible; `advanced={"compile_edges": False, "half_edges": ""}` runs it eagerly in full precision.
-If a CUDA fit returns non-finite coordinates (it warns), refit.
+On an Apple silicon Mac (`device="mps"`) the step runs eagerly in full precision but is not bitwise reproducible;
+see [Installation](../installation.md#gpu). If a GPU fit returns non-finite coordinates (it warns), refit.

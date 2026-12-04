@@ -2,7 +2,7 @@
 title: Installation
 ---
 
-FloDR is on PyPI and needs Python 3.11 or newer. It trains with PyTorch and uses the GPU when one is available.
+FloDR is on PyPI and needs Python 3.11 or newer. It trains with PyTorch and uses a CUDA GPU when one is available.
 
 ```bash
 pip install flodr
@@ -20,14 +20,16 @@ after it.
 ```python
 import flodr
 
-flodr.default_device()  # "cuda" when PyTorch sees a GPU, otherwise "cpu"
+flodr.default_device()  # "cuda" when PyTorch sees a CUDA GPU, otherwise "cpu"
 ```
 
 FloDR runs on the CPU as well, several times slower.
 
 On an Apple silicon Mac, `FloDR(device="mps")` trains on the Mac's GPU through PyTorch's Metal backend. It is
 not picked by default. The nearest-neighbour search stays on the CPU there, and the fit takes the same eager
-single-precision step as on the CPU, so two fits at one seed agree closely but not bit for bit.
+full-precision step as on the CPU. Two fits at one seed are not bitwise equal: they start alike and drift apart
+as training amplifies rounding, so points land in somewhat different places, a few of them far apart, while
+recall@15 stays within 0.01 of a CPU fit's.
 
 ## From source
 

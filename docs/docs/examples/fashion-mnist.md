@@ -9,7 +9,7 @@ python examples/fashion_mnist.py
 [`examples/fashion_mnist.py`](https://github.com/daenuprobst/flodr/blob/main/examples/fashion_mnist.py) fits FloDR
 to the 60,000 Fashion-MNIST training images, as 50 standardised principal components of the pixels, and treats the
 10,000 test images as new points. It needs only FloDR, downloads the images from OpenML on the first run and takes
-about four minutes with a GPU.
+about four minutes with a CUDA GPU.
 
 ```
 transform: 10000 images in 9 ms, 77.1% agree
