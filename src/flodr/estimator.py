@@ -107,7 +107,6 @@ def _hinge_rotation(
     X,
     seed,
     device,
-    metric="euclid",
     n_try=8,
     landmarks=2000,
     steps=400,
@@ -129,23 +128,15 @@ def _hinge_rotation(
         cur = int(dmin.argmax())
         sel.append(cur)
 
-    # every pair is among the landmarks, so their input log distances are computed once, in
-    # the metric of the ordinal term (log Jaccard distance on binary inputs, as train._lh)
+    # every pair is among the landmarks, so their input log distances are computed once
     pool = torch.tensor(sel, device=dev)
     Xp = Xt[pool]
-
-    if metric == "jaccard":
-        inter = Xp @ Xp.T
-        rs = Xp.sum(1)
-        union = (rs[:, None] + rs[None] - inter).clamp_min(1.0)
-        Lx = torch.log((1.0 - inter / union).clamp_min(1e-6))
-    else:
-        Lx = torch.stack(
-            [
-                0.5 * torch.log(((Xp - Xp[i]) ** 2).sum(1).clamp_min(1e-12))
-                for i in range(nl)
-            ]
-        )
+    Lx = torch.stack(
+        [
+            0.5 * torch.log(((Xp - Xp[i]) ** 2).sum(1).clamp_min(1e-12))
+            for i in range(nl)
+        ]
+    )
 
     del Xt, dmin
     Zp = torch.as_tensor(np.asarray(Z_head, np.float32), device=dev)[pool]
@@ -258,16 +249,6 @@ class FloDR(ClassNamePrefixFeaturesOutMixin, TransformerMixin, BaseEstimator):
         if cuda and torch.cuda.is_available():
             _flow_to(self.flow_, self._device)
 
-    @staticmethod
-    def _metric_for(X):
-        uniq = np.unique(X[: min(len(X), 1000)])
-
-        return (
-            "jaccard"
-            if uniq.size <= 2 and set(uniq.tolist()) <= {0.0, 1.0}
-            else "euclid"
-        )
-
     def _check_params(self, max_iter):
         n = self.n_components
 
@@ -336,7 +317,6 @@ class FloDR(ClassNamePrefixFeaturesOutMixin, TransformerMixin, BaseEstimator):
             kw.update(
                 w_stress=float(self.w),
                 stress_ordinal=int(self._FROZEN["stress_ordinal"]),
-                stress_metric=kw.pop("stress_metric", None) or self._metric_for(X),
             )
 
         if self.density:
@@ -384,23 +364,10 @@ class FloDR(ClassNamePrefixFeaturesOutMixin, TransformerMixin, BaseEstimator):
                 f"({Z.shape[1]}); the residual needs at least one dim to stay invertible"
             )
 
-        self._metric = self._metric_for(X)
-
-        # on binary data the graph is built in Jaccard, like the stress term
-        pre = (
-            knn_query(X, None, self._k, "jaccard")
-            if self._metric == "jaccard"
-            else None
-        )
-        # gpu_exact, faiss_exact, usearch_exact, hnsw (approximate) or jaccard_exact
-        info = dict(knn="jaccard_exact" if pre is not None else "unrecorded")
+        # gpu_exact, faiss_exact, usearch_exact or hnsw (approximate)
+        info = dict(knn="unrecorded")
         self.knn_idx_, edge_i, edge_j, w_attr, self.knn_dist_ = fuzzy_knn_graph(
-            X,
-            self._k,
-            precomputed=pre,
-            return_dist=True,
-            device=self._device,
-            info=info,
+            X, self._k, return_dist=True, device=self._device, info=info
         )
         self.knn_backend_ = info["knn"]
 
@@ -425,9 +392,7 @@ class FloDR(ClassNamePrefixFeaturesOutMixin, TransformerMixin, BaseEstimator):
             self._raw_of, self._coords_of = rot.to_raw, rot.to_coords
 
         if self.axes == "hinge" and isinstance(wh, Whitening):
-            R = _hinge_rotation(
-                Z[:, : wh.n_head], X, 0, self._device, metric=self._metric
-            )
+            R = _hinge_rotation(Z[:, : wh.n_head], X, 0, self._device)
             Z[:, : wh.n_head] = Z[:, : wh.n_head] @ R
             rot = RotatedWhitening(wh, R)
             self._raw_of, self._coords_of = rot.to_raw, rot.to_coords
@@ -439,10 +404,10 @@ class FloDR(ClassNamePrefixFeaturesOutMixin, TransformerMixin, BaseEstimator):
             edge_i, edge_j, w_attr = edge_i[sel], edge_j[sel], w_attr[sel]
 
         # the density's input noise: isotropic in X, diagonal in the latent; none on the padding
-        # columns or on binary inputs
+        # columns
         sd = None
 
-        if self.density and self._cfg.density_noise and self._metric == "euclid":
+        if self.density and self._cfg.density_noise:
             wh = getattr(self._raw_of, "__self__", None)
             sigma = self._cfg.density_noise * float(np.median(self.knn_dist_[:, 0]))
             sigma /= np.sqrt(X.shape[1])
@@ -562,7 +527,7 @@ class FloDR(ClassNamePrefixFeaturesOutMixin, TransformerMixin, BaseEstimator):
         c = 0.07 / float(
             np.median(cKDTree(self.embedding_).query(self.embedding_, k=2)[0][:, 1])
         )
-        _, nn = knn_query(self._X, X, self._k, self._metric)
+        _, nn = knn_query(self._X, X, self._k)
         a, b = find_ab(self._cfg.min_dist)
         dev = next(self.flow_.parameters()).device
         Ytr = torch.from_numpy(
@@ -942,7 +907,7 @@ class FloDR(ClassNamePrefixFeaturesOutMixin, TransformerMixin, BaseEstimator):
         if sd is None:
             raise ValueError(
                 "faithful_scale steps at the density's input noise, which this model does not "
-                "have (density=False, density_noise=0 or a binary input)"
+                "have (density=False or density_noise=0)"
             )
 
         if X is None:

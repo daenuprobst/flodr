@@ -458,16 +458,12 @@ def test_coverage_tail(fitted):
     assert cert["tail"]["fibre"]["share"] == (cert["fibre"]["ranks"] < 1 / 20).mean()
 
 
-# a binary input's graph holds each point's true nearest neighbours; asking sklearn for k + 1 and dropping the
-# first used to lose the nearest one, because kneighbors(None) already leaves the point itself out
-def test_jaccard_self_query_keeps_the_nearest():
-    from sklearn.metrics import pairwise_distances
+# binary rows are compared by plain distance like all others
+def test_binary_rows():
+    from sklearn.neighbors import NearestNeighbors
 
-    from flodr.data import knn_query
-
-    X = np.random.default_rng(0).random((300, 64)) < 0.2
-    d, i = knn_query(X, None, 15, "jaccard")
-    D = pairwise_distances(X, metric="jaccard")
-    np.fill_diagonal(D, np.inf)
-    assert not (i == np.arange(300)[:, None]).any()
-    np.testing.assert_allclose(np.sort(d, 1), np.sort(D, 1)[:, :15])
+    X = (np.random.default_rng(0).random((200, 40)) < 0.3).astype(np.float32)
+    m = short().fit(X)
+    d = NearestNeighbors(n_neighbors=15).fit(X).kneighbors()[0]
+    np.testing.assert_allclose(m.knn_dist_, d, atol=1e-5)
+    assert m.density_sigma_ > 0 and np.isfinite(m.score_samples(X[:20])).all()

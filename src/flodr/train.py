@@ -500,8 +500,6 @@ class TrainConfig:
     w_dens: float = 0.0
     # 1 = ordinal hinge on ranks, 0 = log-ratio stress
     stress_ordinal: int = 1
-    # "euclid" | "jaccard" (needs stress_X in {0, 1})
-    stress_metric: str = "euclid"
     # >0 gathers the input distances of sampled pairs this many pairs at a time: the same
     # distances in less memory, for wide inputs on large data (0 = all pairs at once)
     dist_chunk: int = 0
@@ -792,27 +790,7 @@ def _train_flodr(Xp, ei, ej, cfg, rng, return_model, w, stress_X, progress, nois
     if cfg.local_mode not in ("infonce", "umap"):
         raise ValueError(f"local_mode must be infonce|umap, got {cfg.local_mode!r}")
 
-    if cfg.stress_metric not in ("euclid", "jaccard"):
-        raise ValueError(
-            f"stress_metric must be euclid|jaccard, got {cfg.stress_metric!r}"
-        )
-
-    if cfg.w_stress and cfg.stress_metric == "jaccard":
-        vals = torch.unique(x_stress)
-
-        if vals.numel() > 2 or not torch.all((vals == 0) | (vals == 1)):
-            raise ValueError("stress_metric='jaccard' needs binary stress_X")
-
-        row_sums = x_stress.sum(1)
-        # as bytes: the intersection is the same count, read from a quarter of the memory
-        x_stress = x_stress.to(torch.uint8)
-
     def _lh_rows(row_a, row_b):
-        if cfg.stress_metric == "jaccard":
-            inter = (x_stress[row_a] & x_stress[row_b]).sum(1)
-            union = (row_sums[row_a] + row_sums[row_b] - inter).clamp_min(1.0)
-            return torch.log((1.0 - inter / union).clamp_min(1e-6))
-
         return 0.5 * torch.log(
             ((x_stress[row_a] - x_stress[row_b]) ** 2).sum(1).clamp_min(1e-12)
         )
@@ -883,7 +861,6 @@ def _train_flodr(Xp, ei, ej, cfg, rng, return_model, w, stress_X, progress, nois
 
             return r / r.norm().clamp_min(1e-12)
 
-        # in the input's own metric
         ro = log_radius(torch.exp(2 * _lh(edge_i, edge_j)))
 
     aux_n = n if cfg.aux_batch <= 0 else min(cfg.aux_batch, n)

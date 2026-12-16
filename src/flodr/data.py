@@ -7,7 +7,6 @@ from scipy.optimize import curve_fit
 from scipy.sparse import coo_matrix
 from scipy.spatial import cKDTree
 from sklearn.decomposition import PCA
-from sklearn.neighbors import NearestNeighbors
 from usearch.index import Index
 
 
@@ -102,23 +101,13 @@ def raw_coords(X, n_components=50, seed=0):
 EXACT_KNN_MAX = 50_000
 
 
-def knn_query(Xref, Xq, k, metric="euclid"):
+def knn_query(Xref, Xq, k):
     self_q = Xq is None
-
-    if metric == "jaccard":
-        nn = NearestNeighbors(n_neighbors=k, metric="jaccard").fit(
-            np.asarray(Xref, dtype=bool)
-        )
-        # kneighbors(None) already leaves each point out of its own list
-        dist, idx = nn.kneighbors(None if self_q else np.asarray(Xq, dtype=bool))
-
-        return np.asarray(dist, dtype=np.float64), np.asarray(idx, dtype=np.int64)
-    else:
-        # exact, so the thread count cannot change the answer; the fit's thread count,
-        # not every logical CPU
-        dist, idx = cKDTree(Xref).query(
-            Xref if self_q else Xq, k=k + self_q, workers=_threads()
-        )
+    # exact, so the thread count cannot change the answer; the fit's thread count, not
+    # every logical CPU
+    dist, idx = cKDTree(Xref).query(
+        Xref if self_q else Xq, k=k + self_q, workers=_threads()
+    )
 
     if self_q:
         dist, idx = dist[:, 1:], idx[:, 1:]
