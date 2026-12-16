@@ -23,9 +23,10 @@ from .data import (
     knn_query,
     raw_coords,
 )
+from .device import default_device
 from .heat import heat_coordinates, heat_rotation
 from .model import ENERGY_GRID
-from .train import TrainConfig, default_device, raw_recipe, train_flodr
+from .train import TrainConfig, raw_recipe, train_flodr
 
 # in this size range the heaviest quarter of the fuzzy graph keeps more neighbours
 PRUNE_KEEP = 0.25

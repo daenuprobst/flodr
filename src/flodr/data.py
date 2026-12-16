@@ -9,6 +9,8 @@ from scipy.spatial import cKDTree
 from sklearn.decomposition import PCA
 from usearch.index import Index
 
+from .device import default_threads
+
 
 def preprocess(
     X, n_components=50, seed=0, return_inverse=False, return_transform=False, whiten=1.0
@@ -106,7 +108,7 @@ def knn_query(Xref, Xq, k):
     # exact, so the thread count cannot change the answer; the fit's thread count, not
     # every logical CPU
     dist, idx = cKDTree(Xref).query(
-        Xref if self_q else Xq, k=k + self_q, workers=_threads()
+        Xref if self_q else Xq, k=k + self_q, workers=default_threads()
     )
 
     if self_q:
@@ -245,12 +247,6 @@ def _on_gpu(device):
     return str(device).startswith("cuda")
 
 
-def _threads():
-    from .train import default_threads
-
-    return default_threads()
-
-
 def knn_search(Xp, k, exact=None, device=None, info=None):
     X_f32 = np.ascontiguousarray(Xp, dtype=np.float32)
     n, n_dim = X_f32.shape
@@ -293,7 +289,7 @@ def knn_search(Xp, k, exact=None, device=None, info=None):
     info["knn"] = "usearch_exact" if exact else "hnsw"
 
     # HNSW is nondeterministic across threads, so it runs on one
-    threads = _threads() if exact else 1
+    threads = default_threads() if exact else 1
     index.add(np.arange(n), X_f32, threads=threads)
     res = index.search(X_f32, k + 1, threads=threads, exact=exact)
     keys, dist2 = res.keys.astype(np.int64), res.distances.astype(np.float64)
@@ -329,7 +325,7 @@ def _smooth(d_clip, target, n_iter):
 
     blocks = [d_clip[s : s + 8192] for s in range(0, len(d_clip), 8192)]
 
-    with ThreadPoolExecutor(_threads()) as pool:
+    with ThreadPoolExecutor(default_threads()) as pool:
         return np.concatenate(list(pool.map(block, blocks)))
 
 

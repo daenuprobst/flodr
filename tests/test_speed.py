@@ -15,6 +15,7 @@ from scipy.spatial import cKDTree
 from scipy.stats import ks_2samp
 
 import flodr.data as fd
+import flodr.device as fdev
 import flodr.train as ft
 from flodr import FloDR
 from flodr.data import fuzzy_knn_graph, knn_gpu, knn_search
@@ -448,9 +449,9 @@ def test_fit_restores_threads_and_determinism(monkeypatch):
 
     # the default count stays within OMP_NUM_THREADS and the process's CPU affinity
     monkeypatch.setenv("OMP_NUM_THREADS", "1")
-    assert ft.default_threads() == 1
+    assert fdev.default_threads() == 1
     monkeypatch.delenv("OMP_NUM_THREADS")
-    assert ft.default_threads() <= len(os.sched_getaffinity(0))
+    assert fdev.default_threads() <= len(os.sched_getaffinity(0))
 
 
 def test_cpu_knn_unchanged():

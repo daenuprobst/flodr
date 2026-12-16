@@ -1,7 +1,5 @@
-import functools
 import math
 import os
-import re
 import warnings
 from dataclasses import dataclass, field
 from typing import Tuple
@@ -10,88 +8,8 @@ import numpy as np
 import torch
 
 from .data import find_ab
+from .device import default_device, default_threads
 from .model import Coupling, Flow, FourierShift, deterministic
-
-# deterministic GEMM workspace, needed before the first cuBLAS handle exists
-os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
-
-
-def _read(path):
-    try:
-        with open(path) as f:
-            return f.read().strip()
-    except OSError:
-        return ""
-
-
-def _cpu_list(text):
-    cpus = set()
-    for part in filter(None, text.split(",")):
-        if "-" in part:
-            lo, hi = part.split("-")
-            cpus.update(range(int(lo), int(hi) + 1))
-        elif part.isdigit():
-            cpus.add(int(part))
-    return cpus
-
-
-@functools.lru_cache(maxsize=1)
-def default_device() -> str:
-    return "cuda" if torch.cuda.is_available() else "cpu"
-
-
-@functools.lru_cache(maxsize=8)
-def native_bf16(device=None) -> bool:
-    if str(device or default_device()).startswith("cuda"):
-        return torch.cuda.is_available() and torch.cuda.is_bf16_supported()
-
-    return bool(re.search(r"\b(avx512_bf16|amx_bf16)\b", _read("/proc/cpuinfo")))
-
-
-@functools.lru_cache(maxsize=1)
-def perf_cores() -> int:
-    # P-cores only on Intel hybrid CPUs
-    cpus = _cpu_list(_read("/sys/devices/cpu_core/cpus"))
-
-    if not cpus:
-        cpus = _cpu_list(_read("/sys/devices/system/cpu/online")) or set(
-            range(os.cpu_count() or 1)
-        )
-    # collapse SMT siblings
-    groups = {
-        frozenset(
-            _cpu_list(
-                _read(f"/sys/devices/system/cpu/cpu{c}/topology/thread_siblings_list")
-            )
-            or {c}
-        )
-        for c in cpus
-    }
-
-    return max(1, len(groups) if groups else (os.cpu_count() or 2) // 2)
-
-
-def _cgroup_cpus():
-    # cgroup v2 cpu.max holds "quota period", or "max period" without a limit
-    try:
-        quota, period = _read("/sys/fs/cgroup/cpu.max").split()[:2]
-        return max(1, math.ceil(int(quota) / int(period)))
-    except ValueError:
-        return None
-
-
-def default_threads():
-    counts = [perf_cores(), torch.get_num_threads(), _cgroup_cpus() or perf_cores()]
-
-    if hasattr(os, "sched_getaffinity"):
-        counts.append(len(os.sched_getaffinity(0)))
-
-    omp = os.environ.get("OMP_NUM_THREADS", "").strip()
-
-    if omp.isdigit() and int(omp) > 0:
-        counts.append(int(omp))
-
-    return max(1, min(counts))
 
 
 def _ns5(G):
