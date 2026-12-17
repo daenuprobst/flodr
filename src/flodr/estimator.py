@@ -365,8 +365,7 @@ class FloDR(ClassNamePrefixFeaturesOutMixin, TransformerMixin, BaseEstimator):
                 f"({Z.shape[1]}); the residual needs at least one dim to stay invertible"
             )
 
-        # gpu_exact, faiss_exact, usearch_exact or hnsw (approximate)
-        info = dict(knn="unrecorded")
+        info = {}
         self.knn_idx_, edge_i, edge_j, w_attr, self.knn_dist_ = fuzzy_knn_graph(
             X, self._k, return_dist=True, device=self._device, info=info
         )
@@ -528,13 +527,13 @@ class FloDR(ClassNamePrefixFeaturesOutMixin, TransformerMixin, BaseEstimator):
         c = 0.07 / float(
             np.median(cKDTree(self.embedding_).query(self.embedding_, k=2)[0][:, 1])
         )
-        _, nn = knn_query(self._X, X, self._k)
         a, b = find_ab(self._cfg.min_dist)
         dev = next(self.flow_.parameters()).device
+        X_fit, Xt = (torch.as_tensor(v, device=dev) for v in (self._X, X))
+        nn = knn_query(X_fit, self._k, Xt)[1]
         Ytr = torch.from_numpy(
             np.ascontiguousarray(self.embedding_ * c, np.float32)
         ).to(dev)
-        nn_t = torch.from_numpy(nn).to(dev)
         y = (self._forward(X)[:, : self.n_components] * c).clone().requires_grad_(True)
         opt = torch.optim.Adam([y], lr=lr)
 
@@ -542,7 +541,7 @@ class FloDR(ClassNamePrefixFeaturesOutMixin, TransformerMixin, BaseEstimator):
             return 1.0 / (1.0 + a * (d2 + 1e-6) ** b)
 
         for _ in range(steps):
-            d2 = ((y[:, None, :] - Ytr[nn_t]) ** 2).sum(-1)
+            d2 = ((y[:, None, :] - Ytr[nn]) ** 2).sum(-1)
             loss = -torch.log(q(d2) + 1e-6).mean()
             opt.zero_grad(set_to_none=True)
             loss.backward()

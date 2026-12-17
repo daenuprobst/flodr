@@ -1,15 +1,14 @@
-import warnings
+import math
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
+import torch
 from scipy.linalg import null_space
 from scipy.optimize import curve_fit
 from scipy.sparse import coo_matrix
-from scipy.spatial import cKDTree
 from sklearn.decomposition import PCA
-from usearch.index import Index
 
-from .device import default_threads
+from .device import default_device, default_threads
 
 
 def preprocess(
@@ -100,213 +99,46 @@ def raw_coords(X, n_components=50, seed=0):
     return Z, wh.to_raw, wh.to_coords
 
 
-EXACT_KNN_MAX = 50_000
+def knn_query(X, k, Q=None, extra=16, cells=2**25):
+    # the k nearest rows of X for each row of Q, or for X itself without self. fp32 GEMM on
+    # centred data picks k + extra candidates, re-ranked in float64; ties in index order
+    n, dev, mean = len(X), X.device, X.mean(0)
+    own = Q is None
+    Xc = X - mean
+    Qc = Xc if own else Q - mean
+    Q = X if own else Q
+    sq, m, out = (Xc**2).sum(1), min(k + extra, n - own), []
+
+    for rows in torch.arange(len(Q), device=dev).split(max(1, cells // n)):
+        d2 = torch.addmm(sq.expand(len(rows), n), Qc[rows], Xc.T, alpha=-2)
+
+        if own:
+            d2[torch.arange(len(rows), device=dev), rows] = math.inf
+
+        cand = d2.topk(m, largest=False).indices.sort(1).values
+        chunk = max(1, 2**22 // m // X.shape[1])
+
+        for i, j in zip(rows.split(chunk), cand.split(chunk)):
+            exact = ((Q[i, None].double() - X[j].double()) ** 2).sum(2)
+            exact, order = exact.sort(dim=1, stable=True)
+            out.append((exact[:, :k].sqrt(), j.gather(1, order)[:, :k]))
+
+    return tuple(torch.cat(v) for v in zip(*out))
 
 
-def knn_query(Xref, Xq, k):
-    self_q = Xq is None
-    # exact, so the thread count cannot change the answer; the fit's thread count, not
-    # every logical CPU
-    dist, idx = cKDTree(Xref).query(
-        Xref if self_q else Xq, k=k + self_q, workers=default_threads()
-    )
-
-    if self_q:
-        dist, idx = dist[:, 1:], idx[:, 1:]
-
-    return np.asarray(dist, dtype=np.float64), np.asarray(idx, dtype=np.int64)
-
-
-def _canonical(keys, dist2, first, k):
-    # (distance, index) order, then self pushed last and dropped; rows first, first + 1, ...
-    import torch
-
-    keys, order = torch.sort(keys, dim=1, stable=True)
-    dist2, by_dist = torch.sort(torch.gather(dist2, 1, order), dim=1, stable=True)
-    keys = torch.gather(keys, 1, by_dist)
-    own = torch.arange(first, first + len(keys), device=keys.device)[:, None]
-    order = torch.sort((keys == own).to(torch.uint8), dim=1, stable=True)[1]
-
-    return torch.gather(keys, 1, order)[:, :k], torch.gather(dist2, 1, order)[:, :k]
-
-
-# columns per group of _smallest
-KNN_GROUP = 32
-
-
-def _smallest(blk, c):
-    # the c smallest of each row. They lie in the c groups of columns with the smallest
-    # minima, so one pass for the minima and two small top-k stand in for a top-k over
-    # the block; among more equal values than c either way returns any c of them
-    import torch
-
-    rows, cols = blk.shape
-    groups = cols // KNN_GROUP
-
-    if groups < 4 * c:
-        return torch.topk(blk, min(c, cols), dim=1, largest=False, sorted=False)
-
-    head = groups * KNN_GROUP
-    mins = blk[:, :head].view(rows, groups, KNN_GROUP).amin(2)
-    pick = torch.topk(mins, c, dim=1, largest=False, sorted=False)[1]
-    cand = pick[:, :, None] * KNN_GROUP + torch.arange(KNN_GROUP, device=blk.device)
-    cand = cand.view(rows, -1)
-
-    if head < cols:
-        tail = torch.arange(head, cols, device=blk.device).expand(rows, -1)
-        cand = torch.cat([cand, tail], 1)
-
-    v, j = torch.topk(torch.gather(blk, 1, cand), c, dim=1, largest=False, sorted=False)
-
-    return v, torch.gather(cand, 1, j)
-
-
-def _gpu_blocks(X, Xc, sq, c, cells, rq, k):
-    import torch
-
-    n = len(X)
-    br = min(n, max(256, cells // 4096))
-    bq = min(n, max(1, cells // br))
-    keys = np.empty((n, k), np.int64)
-    dist2 = np.empty((n, k), np.float64)
-    # |x|^2 - 2 q.x as one product, |x|^2 a column against a column of ones: added to
-    # the block afterwards it costs two more passes over the block
-    ref = torch.cat([Xc, sq[:, None]], 1)
-    one = torch.ones_like(sq[:, None])
-
-    for qs in range(0, n, bq):
-        q = torch.cat([-2.0 * Xc[qs : qs + bq], one[qs : qs + bq]], 1)
-        best_d = best_i = None
-
-        for rs in range(0, n, br):
-            # |q|^2 is the same along a row, so it is left out of the ranking
-            blk = q @ ref[rs : rs + br].T
-            v, i = _smallest(blk, c)
-            i = i + rs
-
-            if best_d is not None:
-                v, i = torch.cat([best_d, v], 1), torch.cat([best_i, i], 1)
-                v, j = torch.topk(v, c, dim=1, largest=False, sorted=False)
-                i = torch.gather(i, 1, j)
-
-            best_d, best_i = v, i
-
-        for s in range(0, len(q), rq):
-            rows = slice(qs + s, qs + s + min(rq, len(q) - s))
-            cand = best_i[s : s + rq]
-            diff = X[rows][:, None, :].double() - X[cand].double()
-            cand, d2 = _canonical(cand, (diff**2).sum(-1), rows.start, k)
-            keys[rows] = cand.cpu().numpy()
-            dist2[rows] = d2.cpu().numpy()
-
-    return np.sqrt(dist2), keys
-
-
-def knn_gpu(Xp, k, device="cuda", extra=16, cells=None):
-    # fp32 GEMM on centred data picks k + 1 + extra candidates, re-ranked in float64:
-    # exact unless fp32 rounding exceeds the gap from the k-th to the last candidate
-    import torch
-
-    dev = torch.device(device)
-    X = torch.as_tensor(np.ascontiguousarray(Xp, dtype=np.float32), device=dev)
-    n, n_dim = X.shape
-    c = min(n, k + 1 + extra)
-    Xc = X - X.mean(0, dtype=torch.float64).float()
-    sq = (Xc * Xc).sum(1)
-
-    # buffers take at most a quarter of free memory (24 bytes: the re-rank's three
-    # float64 arrays); out of memory, retry at a quarter of the size
-    for attempt in range(4):
-        free = torch.cuda.mem_get_info(dev)[0] if dev.type == "cuda" else 2**32
-        budget = max(2**24, free // 4) >> (2 * attempt)
-        block = cells or max(2**20, min(budget // 2, 2**30) // 4)
-        rq = max(1, min(2**28, budget // 2) // (24 * c * n_dim))
-
-        try:
-            with torch.no_grad():
-                tf32 = torch.backends.cuda.matmul.allow_tf32
-                torch.backends.cuda.matmul.allow_tf32 = False
-
-                try:
-                    return _gpu_blocks(X, Xc, sq, c, block, rq, k)
-                finally:
-                    torch.backends.cuda.matmul.allow_tf32 = tf32
-        except torch.cuda.OutOfMemoryError:
-            if attempt == 3 or cells:
-                raise
-
-            torch.cuda.empty_cache()
-
-
-def _on_gpu(device):
-    import torch
-
-    if device is None:
-        return torch.cuda.is_available()
-
-    return str(device).startswith("cuda")
+def _tensor(X, device=None):
+    return torch.as_tensor(np.ascontiguousarray(X, np.float32), device=device)
 
 
 def knn_search(Xp, k, exact=None, device=None, info=None):
-    X_f32 = np.ascontiguousarray(Xp, dtype=np.float32)
-    n, n_dim = X_f32.shape
-    info = {} if info is None else info
+    # always exact, exact=False is accepted for older code
+    dev = torch.device(device or default_device())
+    dist, idx = knn_query(_tensor(Xp, dev), k)
 
-    if exact is not False and _on_gpu(device):
-        try:
-            out = knn_gpu(X_f32, k, "cuda" if device is None else device)
-            info["knn"] = "gpu_exact"
-            return out
-        except RuntimeError as err:
-            warnings.warn(
-                f"the GPU kNN failed ({str(err).splitlines()[0][:160]}); searching on the CPU, "
-                f"exact up to {EXACT_KNN_MAX} points and approximate (HNSW) above",
-                RuntimeWarning,
-                stacklevel=2,
-            )
+    if info is not None:
+        info["knn"] = "gpu_exact" if dev.type == "cuda" else "cpu_exact"
 
-    if exact is None:
-        exact = n <= EXACT_KNN_MAX
-
-    if exact:
-        try:
-            # exact and deterministic even multithreaded
-            import faiss
-
-            index = faiss.IndexFlatL2(n_dim)
-            index.add(X_f32)
-            dist2, keys = index.search(X_f32, k + 1)
-            keys, dist2 = keys.astype(np.int64), dist2.astype(np.float64)
-            order = np.argsort(keys == np.arange(n)[:, None], axis=1, kind="stable")
-            keys = np.take_along_axis(keys, order, axis=1)[:, :k]
-            dist2 = np.take_along_axis(dist2, order, axis=1)[:, :k]
-            info["knn"] = "faiss_exact"
-            return np.sqrt(np.clip(dist2, 0, None)), keys
-        except ImportError:
-            pass
-
-    index = Index(ndim=n_dim, metric="l2sq", dtype="f32")
-    info["knn"] = "usearch_exact" if exact else "hnsw"
-
-    # HNSW is nondeterministic across threads, so it runs on one
-    threads = default_threads() if exact else 1
-    index.add(np.arange(n), X_f32, threads=threads)
-    res = index.search(X_f32, k + 1, threads=threads, exact=exact)
-    keys, dist2 = res.keys.astype(np.int64), res.distances.astype(np.float64)
-
-    if exact:
-        # multithreaded exact search returns ties in any order, which flips graph edges
-        # from run to run
-        order = np.lexsort((keys, dist2), axis=1)
-        keys = np.take_along_axis(keys, order, axis=1)
-        dist2 = np.take_along_axis(dist2, order, axis=1)
-
-    # push self last
-    order = np.argsort(keys == np.arange(n)[:, None], axis=1, kind="stable")
-    keys = np.take_along_axis(keys, order, axis=1)[:, :k]
-    dist2 = np.take_along_axis(dist2, order, axis=1)[:, :k]
-
-    return np.sqrt(dist2), keys
+    return dist.cpu().numpy(), idx.cpu().numpy()
 
 
 def _smooth(d_clip, target, n_iter):

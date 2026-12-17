@@ -12,7 +12,6 @@ dependencies = [
     "scikit-learn>=1.6",
     "matplotlib>=3.7",
     "torch>=2.1",
-    "usearch>=2.25.3",
     "typing-extensions>=4.15",
     "tqdm>=4.66",
     "threadpoolctl>=3.1",

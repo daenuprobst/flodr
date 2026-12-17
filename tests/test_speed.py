@@ -18,7 +18,7 @@ import flodr.data as fd
 import flodr.device as fdev
 import flodr.train as ft
 from flodr import FloDR
-from flodr.data import fuzzy_knn_graph, knn_gpu, knn_search
+from flodr.data import fuzzy_knn_graph, knn_query, knn_search
 from flodr.model import Flow, FourierShift
 
 GPU = pytest.mark.skipif(not torch.cuda.is_available(), reason="no GPU")
@@ -331,47 +331,41 @@ def exact_knn(X, k):
 
 
 @pytest.mark.parametrize("device", DEVICES)
-def test_knn_gpu_is_exact(device):
+def test_knn_is_exact(device):
     torch.set_num_threads(2)
     X = blobs(3000, 20)
     # duplicated rows tie at distance 0, in index order
     X[100] = X[7]
     X[2500] = X[7]
-    d, i = knn_gpu(X, 15, device)
+    d, i = knn_search(X, 15, device=device)
     dr, ir = exact_knn(X, 15)
     np.testing.assert_allclose(d, dr, rtol=1e-6, atol=1e-6)
     assert (i == ir).mean() > 0.999
     assert list(i[7, :2]) == [100, 2500] and list(i[100, :2]) == [7, 2500]
-    # small blocks merge across the reference chunks to the same graph
-    d2, i2 = knn_gpu(X, 15, device, cells=2**18)
-    assert np.array_equal(i2, i) and np.array_equal(d2, d)
+    # small blocks merge to the same graph
+    d2, i2 = knn_query(torch.as_tensor(X, device=device), 15, cells=2**18)
+    assert np.array_equal(i2.cpu(), i) and np.array_equal(d2.cpu(), d)
 
 
 @pytest.mark.parametrize("device", DEVICES)
-def test_knn_wide_blocks(device):
-    # blocks wide enough to take their candidates from group minima, with a ragged tail of columns, give
-    # the graph of the exact search and of the narrow blocks that use a plain top-k
+def test_knn_uncentred(device):
+    # an offset of 30 moved half the rows' neighbour sets when the fp32 GEMM ran on the data as given
     torch.set_num_threads(2)
-    X = blobs(6000, 20)
-    X[100] = X[7]
-    d, i = knn_gpu(X, 15, device)
+    X = blobs(4000, 50) + 30.0
+    d, i = knn_search(X, 15, device=device)
     dr, ir = exact_knn(X, 15)
-    np.testing.assert_allclose(d, dr, rtol=1e-6, atol=1e-6)
-    assert (i == ir).mean() > 0.999
-    d2, i2 = knn_gpu(X, 15, device, cells=2**18)
-    assert np.array_equal(i2, i) and np.array_equal(d2, d)
+    np.testing.assert_allclose(d, dr, rtol=1e-6)
+    differ = [r for r in range(len(X)) if set(i[r]) != set(ir[r])]
+    assert all(np.allclose(d[r], dr[r], rtol=1e-6) for r in differ)
+    assert len(differ) < 5
 
 
-def test_smallest_is_a_top_k():
-    # the values are those of a top-k over the whole block, ties included, each from its own column
-    g = torch.Generator().manual_seed(0)
-    blk = torch.randn(64, 5000, generator=g)
-    blk[:, ::7] = blk[:, 3:4]
-    v, i = fd._smallest(blk, 32)
-    want = torch.topk(blk, 32, dim=1, largest=False)[0]
-    assert torch.equal(torch.sort(v, 1)[0], torch.sort(want, 1)[0])
-    assert torch.equal(torch.gather(blk, 1, i), v)
-    assert all(len(set(row.tolist())) == 32 for row in i)
+def test_knn_of_new_rows():
+    X, Q = blobs(900, 12), blobs(50, 12, seed=1)
+    d, i = knn_query(torch.as_tensor(X), 5, torch.as_tensor(Q))
+    dr, ir = cKDTree(X).query(Q, k=5)
+    np.testing.assert_allclose(d, dr, rtol=1e-6)
+    np.testing.assert_array_equal(i, ir)
 
 
 def test_smooth_blocks_change_nothing():
@@ -390,42 +384,14 @@ def test_smooth_blocks_change_nothing():
     assert np.array_equal(fd._smooth(d, target, 64), sigma)
 
 
-@pytest.mark.parametrize("device", DEVICES)
-def test_knn_gpu_uncentred(device):
-    # an offset of 30 moved half the rows' neighbour sets when the fp32 GEMM ran on the data as given
-    torch.set_num_threads(2)
-    X = blobs(4000, 50) + 30.0
-    d, i = knn_gpu(X, 15, device)
-    dr, ir = exact_knn(X, 15)
-    np.testing.assert_allclose(d, dr, rtol=1e-6)
-    differ = [r for r in range(len(X)) if set(i[r]) != set(ir[r])]
-    assert all(np.allclose(d[r], dr[r], rtol=1e-6) for r in differ)
-    assert len(differ) < 5
-
-
-def test_knn_gpu_failure_is_visible(monkeypatch):
-    import flodr.data as fd
-
-    def broken(*a, **kw):
-        raise RuntimeError("CUDA out of memory")
-
-    monkeypatch.setattr(fd, "knn_gpu", broken)
-    info = {}
-    with pytest.warns(RuntimeWarning, match="GPU kNN failed"):
-        d, i = knn_search(blobs(500, 12), 15, device="cuda", info=info)
-    assert info["knn"] in ("faiss_exact", "usearch_exact") and i.shape == (500, 15)
-
-
 def test_backends_recorded():
     m = FloDR(device="cpu", max_iter=20, verbose=False, density=False).fit(
         blobs(300, 12)
     )
-    assert (
-        m.knn_backend_ in ("faiss_exact", "usearch_exact") and m.step_mode_ == "eager"
-    )
+    assert m.knn_backend_ == "cpu_exact" and m.step_mode_ == "eager"
     info = {}
-    knn_search(blobs(300, 12), 15, exact=False, device="cpu", info=info)
-    assert info["knn"] == "hnsw"
+    knn_search(blobs(300, 12), 15, device="cpu", info=info)
+    assert info["knn"] == "cpu_exact"
 
 
 def test_fit_restores_threads_and_determinism(monkeypatch):
@@ -452,14 +418,6 @@ def test_fit_restores_threads_and_determinism(monkeypatch):
     assert fdev.default_threads() == 1
     monkeypatch.delenv("OMP_NUM_THREADS")
     assert fdev.default_threads() <= len(os.sched_getaffinity(0))
-
-
-def test_cpu_knn_unchanged():
-    # on the CPU the graph is still exact FAISS (or usearch exact) up to EXACT_KNN_MAX cells
-    X = blobs(800, 12)
-    d, i = knn_search(X, 15, device="cpu")
-    dr, ir = exact_knn(X, 15)
-    assert (i == ir).mean() > 0.999 and np.allclose(d, dr, rtol=1e-4, atol=1e-4)
 
 
 def short_gpu(**adv):

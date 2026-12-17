@@ -62,7 +62,7 @@ flodr.preprocess
 |---|---|
 | `raw_coords` | the PCA whitening, with its forward and inverse maps |
 | `fuzzy_knn_graph` | the fuzzy neighbour graph used for training |
-| `knn_search` | nearest neighbours of every point, exact on the GPU |
+| `knn_search` | the exact nearest neighbours of every point |
 | `global_pairs` | random pairs for the global terms |
 | `find_ab` | the parameters of the layout kernel |
 | `preprocess` | PCA to at most `n_components` components scaled to unit variance, optionally with its inverse and transform |

@@ -98,10 +98,10 @@ def test_rotation_is_orthogonal_and_aligned():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="no GPU")
 def test_heat_coordinates_cpu_matches_gpu():
-    from flodr.data import knn_query
+    from flodr.data import knn_search
 
     X, _ = branches(2000, 20)
-    d, i = knn_query(X, None, 15)
+    d, i = knn_search(X, 15)
     a = heat_coordinates(d, i, 2, None)
     b = heat_coordinates(d, i, 2, "cuda")
     s = np.sign((a * b).sum(0))
