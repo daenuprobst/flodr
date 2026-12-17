@@ -11,10 +11,10 @@ import warnings
 import numpy as np
 import pytest
 import torch
+from scipy.optimize import brentq
 from scipy.spatial import cKDTree
 from scipy.stats import ks_2samp
 
-import flodr.data as fd
 import flodr.device as fdev
 import flodr.train as ft
 from flodr import FloDR
@@ -368,20 +368,21 @@ def test_knn_of_new_rows():
     np.testing.assert_array_equal(i, ir)
 
 
-def test_smooth_blocks_change_nothing():
-    # the kernel-width search in blocks and threads is the one loop over all cells, bit for bit
-    rng = np.random.default_rng(0)
-    d = np.sort(rng.random((20000, 15)), 1)
-    d -= d[:, :1]
-    d[:5] = 0.0
-    d[5, 1:] = 1e6 * np.arange(1, 15)
-    target = np.log2(15)
-    lo, hi, sigma = np.zeros(len(d)), np.full(len(d), np.inf), np.ones(len(d))
-    for _ in range(64):
-        over = np.exp(-d / sigma[:, None]).sum(1) > target
-        hi[over], lo[~over] = sigma[over], sigma[~over]
-        sigma = np.where(over | np.isfinite(hi), (lo + hi) / 2, sigma * 2)
-    assert np.array_equal(fd._smooth(d, target, 64), sigma)
+def test_fuzzy_graph():
+    # against UMAP's definition, one row at a time
+    X = blobs(300, 5)
+    d, idx = knn_search(X, 15, device="cpu")
+    W = np.zeros((300, 300))
+
+    for r in range(300):
+        rest = d[r] - d[r, 0]
+        sigma = brentq(lambda s: np.exp(-rest / s).sum() - np.log2(15), 1e-3, 1e3)
+        W[r, idx[r]] = np.exp(-rest / sigma)
+
+    W = W + W.T - W * W.T
+    _, i, j, w = fuzzy_knn_graph(X, 15, device="cpu")
+    assert (i < j).all() and len(i) == (np.triu(W) > 0).sum()
+    np.testing.assert_allclose(w, W[i, j], rtol=1e-4)
 
 
 def test_backends_recorded():

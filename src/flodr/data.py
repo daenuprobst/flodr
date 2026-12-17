@@ -1,5 +1,4 @@
 import math
-from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import torch
@@ -8,7 +7,7 @@ from scipy.optimize import curve_fit
 from scipy.sparse import coo_matrix
 from sklearn.decomposition import PCA
 
-from .device import default_device, default_threads
+from .device import default_device
 
 
 def preprocess(
@@ -126,6 +125,30 @@ def knn_query(X, k, Q=None, extra=16, cells=2**25):
     return tuple(torch.cat(v) for v in zip(*out))
 
 
+def fuzzy_graph(dist, idx, n_iter=64):
+    # UMAP's graph: bisection for each row's kernel width, then the fuzzy union
+    n, k = idx.shape
+    d = dist - dist[:, :1]
+    lo, hi = torch.zeros_like(d[:, :1]), torch.full_like(d[:, :1], math.inf)
+    sigma = torch.ones_like(lo)
+
+    for _ in range(n_iter):
+        over = torch.exp(-d / sigma).sum(1, keepdim=True) > math.log2(k)
+        lo, hi = torch.where(over, lo, sigma), torch.where(over, sigma, hi)
+        sigma = torch.where(hi.isfinite(), (lo + hi) / 2, 2 * sigma)
+
+    w = torch.exp(-d / sigma).flatten().cpu().numpy()
+    rows = np.arange(n).repeat(k)
+    A = coo_matrix((w, (rows, idx.flatten().cpu().numpy())), shape=(n, n)).tocsr()
+    B = (A + A.T - A.multiply(A.T)).tocoo()
+    mask = B.row < B.col
+    i, j, w = (
+        torch.as_tensor(v[mask], device=idx.device) for v in (B.row, B.col, B.data)
+    )
+
+    return i.long(), j.long(), w.float()
+
+
 def _tensor(X, device=None):
     return torch.as_tensor(np.ascontiguousarray(X, np.float32), device=device)
 
@@ -141,56 +164,19 @@ def knn_search(Xp, k, exact=None, device=None, info=None):
     return dist.cpu().numpy(), idx.cpu().numpy()
 
 
-def _smooth(d_clip, target, n_iter):
-    # UMAP's bisection for each cell's kernel width, in blocks that fit the cache and
-    # across the fit's threads; a cell's arithmetic does not depend on its block
-    def block(d):
-        m = len(d)
-        lo, hi, sigma = np.zeros(m), np.full(m, np.inf), np.ones(m)
-
-        for _ in range(n_iter):
-            over = np.exp(-d / sigma[:, None]).sum(1) > target
-            hi[over], lo[~over] = sigma[over], sigma[~over]
-            sigma = np.where(over | np.isfinite(hi), (lo + hi) / 2, sigma * 2)
-
-        return sigma
-
-    blocks = [d_clip[s : s + 8192] for s in range(0, len(d_clip), 8192)]
-
-    with ThreadPoolExecutor(default_threads()) as pool:
-        return np.concatenate(list(pool.map(block, blocks)))
-
-
 def fuzzy_knn_graph(
     Xp, k, n_iter=64, precomputed=None, return_dist=False, device=None, info=None
 ):
     n = len(Xp)
+    dist, idx = precomputed or knn_search(Xp, k, device=device, info=info)
 
-    if precomputed is not None:
-        dist, idx = precomputed
-        if dist.shape != (n, k) or idx.shape != (n, k):
-            raise ValueError(
-                f"precomputed must be two ({n},{k}) arrays, got "
-                f"{dist.shape} and {idx.shape}"
-            )
-    else:
-        dist, idx = knn_search(Xp, k, device=device, info=info)
+    if dist.shape != (n, k) or idx.shape != (n, k):
+        raise ValueError(
+            f"precomputed must be two ({n},{k}) arrays, got {dist.shape} and {idx.shape}"
+        )
 
-    rho = dist[:, 0]
-    d_clip = np.clip(dist - rho[:, None], 0, None)
-    sigma = _smooth(d_clip, np.log2(k), n_iter)
-    w_attr = np.exp(-d_clip / sigma[:, None])
-    rows = np.repeat(np.arange(n), k)
-    A = coo_matrix((w_attr.ravel(), (rows, idx.ravel())), shape=(n, n)).tocsr()
-    B = (A + A.T - A.multiply(A.T)).tocoo()
-
-    mask = B.row < B.col
-    out = (
-        idx,
-        B.row[mask].astype(np.int64),
-        B.col[mask].astype(np.int64),
-        B.data[mask].astype(np.float32),
-    )
+    edges = fuzzy_graph(torch.as_tensor(dist), torch.as_tensor(idx), n_iter)
+    out = (idx, *(v.numpy() for v in edges))
 
     return out + (dist,) if return_dist else out
 
