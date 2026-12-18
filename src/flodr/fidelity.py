@@ -1,3 +1,4 @@
+import copy
 import math
 import warnings
 
@@ -33,6 +34,18 @@ def _rank(below, ties, n, rng):
     return (below + rng.random(np.shape(below)) * (ties + 1.0)) / (n + 1.0)
 
 
+def _interval(k, n, alpha):
+    # Clopper-Pearson, for the share k / n
+    lo = beta.ppf(alpha / 2, k, n - k + 1) if k else 0.0
+    hi = beta.ppf(1 - alpha / 2, k + 1, n - k) if k < n else 1.0
+
+    return float(lo), float(hi)
+
+
+def _verdict(passed):
+    return {True: "certified", False: "refused", None: "undecided"}[passed]
+
+
 def band(u, margin=0.1, alpha=0.05):
     # an equivalence test, not a p-value: the KS distance from uniform and its DKW
     # band at level alpha against margin
@@ -42,16 +55,135 @@ def band(u, margin=0.1, alpha=0.05):
         max((np.arange(1, n + 1) / n - srt).max(), (srt - np.arange(n) / n).max())
     )
     eps = math.sqrt(math.log(2.0 / alpha) / (2.0 * n))
+    passed = None
 
     if ks + eps <= margin:
-        passed, certifies = True, "certified"
+        passed = True
     elif ks - eps > margin:
-        passed, certifies = False, "refused"
-    else:
-        passed, certifies = None, "undecided"
+        passed = False
 
     return dict(
-        ks=ks, band=eps, mean=float(np.mean(u)), passed=passed, certifies=certifies
+        ks=ks,
+        band=eps,
+        mean=float(np.mean(u)),
+        passed=passed,
+        certifies=_verdict(passed),
+    )
+
+
+def _split_tail(est, rng):
+    # a tail refitted on half the cells, and the other half to certify it on
+    perm = rng.permutation(len(est._coords))
+    fold_a, fold_b = perm[: len(perm) // 2], perm[len(perm) // 2 :]
+    flow = copy.deepcopy(est.flow_)
+    flow._density_args = None
+    flow.tail, flow._cond = torch.nn.ModuleList(), None
+    flow.fit_cond_tail_cv(
+        est._coords[fold_a],
+        seed=est._seed,
+        noise_sd=est._density_sd(),
+        **getattr(flow, "_tail_kw", {}),
+    )
+
+    return flow, est._coords[fold_b]
+
+
+@torch.no_grad()
+def _map_ranks(est, cond, lp_cell, rng, n_draws=20_000):
+    # ranks of log p(y) among draws of the map density
+    kw = dict(device=cond.ymu.device, generator=torch.Generator(cond.ymu.device))
+    kw["generator"].manual_seed(est._seed + 43)
+    w = torch.softmax(cond.ylogw, 0)
+    comp = torch.multinomial(w, n_draws, replacement=True, generator=kw["generator"])
+    y = cond.ymu[comp] + torch.exp(0.5 * cond.ylogvar[comp]) * torch.randn(
+        (n_draws, cond.ymu.shape[1]), **kw
+    )
+    lp = np.sort(cond.y_log_prob(y).cpu().numpy())
+    below = np.searchsorted(lp, lp_cell, side="left")
+    ties = np.searchsorted(lp, lp_cell, side="right") - below
+
+    return _rank(below, ties, n_draws, rng)
+
+
+def coverage_certificate(est, X, n_draws, margin, alpha, n_bins, min_pts):
+    # held-out cells ranked among exact draws of the fitted law: each cell's log p(r | y)
+    # among draws from the fibre of its own position, and log p(y) among draws of the map
+    # density. Both ranks are uniform when the law is right, so the certificate is an
+    # equivalence band around the diagonal, not a p-value
+    rng = np.random.default_rng(est._seed + 41)
+    held_out = "new cells"
+
+    if X is None:
+        held_out = "tail refitted on half the cells"
+        flow, xc = _split_tail(est, rng)
+    else:
+        flow, xc = est.flow_, est._to_coords(X)
+
+    xc = est._noised(np.asarray(xc, np.float32))
+
+    with torch.no_grad():
+        y = flow.forward_main(torch.as_tensor(xc, device=_dev(est)))[:, : flow.k]
+        lp_cell = flow.cond.y_log_prob(y).cpu().numpy()
+
+    Y = y.cpu().numpy()
+    u = flow.fibre_ranks(xc, n_draws=n_draws, seed=est._seed)
+    v = _map_ranks(est, flow.cond, lp_cell, rng)
+
+    def ranked(r):
+        inside = int((r >= 0.1).sum())
+
+        return dict(
+            ranks=r,
+            cov90=inside / len(r),
+            cov90_ci=_interval(inside, len(r), alpha),
+            **band(r, margin, alpha),
+        )
+
+    # flags the map bins whose 90% fibre regions hold demonstrably fewer than 0.9 - margin
+    # of the held-out cells
+    lo_y, hi_y = est._layout_bounds()
+    bix = np.clip(
+        ((Y - lo_y) / (hi_y - lo_y + 1e-9) * n_bins).astype(int), 0, n_bins - 1
+    )
+    bin_id = bix[:, 0] * n_bins + bix[:, 1]
+    regions = []
+
+    for b in np.unique(bin_id):
+        r = u[bin_id == b]
+
+        if len(r) < min_pts:
+            continue
+
+        inside = int((r >= 0.1).sum())
+        hi = _interval(inside, len(r), alpha)[1]
+        regions.append(dict(bin=int(b), n=len(r), cov90=inside / len(r), cov90_hi=hi))
+
+    fibre, dmap = ranked(u), ranked(v)
+    both = (fibre["passed"], dmap["passed"])
+    passed = False if False in both else (None if None in both else True)
+
+    # the share of cells less likely than every draw, with its one-sided Clopper-Pearson
+    # bound and the nominal 1 / (M + 1); reported, not part of the verdict
+    def tail(r, m):
+        n, k_out = len(r), int((r < 1.0 / (m + 1)).sum())
+        hi = _interval(k_out, n, 2 * alpha)[1]
+
+        return dict(share=k_out / n, upper=hi, nominal=1.0 / (m + 1), n=n)
+
+    return dict(
+        fibre=fibre,
+        map=dmap,
+        tail=dict(fibre=tail(u, n_draws), map=tail(v, 20_000)),
+        regions=regions,
+        flagged=[r["bin"] for r in regions if r["cov90_hi"] < 0.9 - margin],
+        bin_id=bin_id,
+        positions=Y,
+        passed=passed,
+        certifies=_verdict(passed),
+        margin=margin,
+        n_cells=len(u),
+        n_draws=n_draws,
+        held_out=held_out,
     )
 
 
@@ -145,16 +277,8 @@ def energy_certificate(
     # one-sided Clopper-Pearson upper bound, reported without a verdict
     n = len(u)
     exc = int((u > 0.95).sum())
-    upper = float(beta.ppf(1 - alpha, exc + 1, n - exc)) if exc < n else 1.0
-
     e = band(u, margin, alpha)
-
-    if e["passed"] is False or not prec_ok:
-        passed, certifies = False, "refused"
-    elif e["passed"]:
-        passed, certifies = True, "certified"
-    else:
-        passed, certifies = None, "undecided"
+    passed = e["passed"] if prec_ok else False
 
     return dict(
         energy=dict(ranks=u, **e),
@@ -166,10 +290,12 @@ def energy_certificate(
             cell_median=float(np.median(d_cell)),
             passed=bool(prec_ok),
         ),
-        exceedance=dict(share=exc / n, upper=upper, alpha=alpha),
+        exceedance=dict(
+            share=exc / n, upper=_interval(exc, n, 2 * alpha)[1], alpha=alpha
+        ),
         positions=pos,
         passed=passed,
-        certifies=certifies,
+        certifies=_verdict(passed),
         margin=margin,
         n_cells=n,
         n_draws=n_draws,
