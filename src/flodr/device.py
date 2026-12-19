@@ -85,3 +85,24 @@ def default_threads():
         counts.append(int(omp))
 
     return max(1, min(counts))
+
+
+def compiled(fn):
+    from torch._inductor import config
+
+    # a split reduction suits few rows only, and the compiler caches the choice on disk for
+    # the next data set
+    whole = {k: False for k in ("split_reductions",) if hasattr(config, k)}
+    # sizes are symbolic, so the kernels of one input width serve every data set, where
+    # static sizes compile anew for each; Python numbers stay the constants they are,
+    # as tracing them as symbols first costs a second trace
+    fast = torch.compile(fn, dynamic=True, fullgraph=True, options=whole)
+    # map dimensions, data sizes and phases need more kernels than the default limit of 8
+    want = dict(specialize_int=True, specialize_float=True, recompile_limit=64)
+    held = {k: v for k, v in want.items() if hasattr(torch._dynamo.config, k)}
+
+    def step(*args):
+        with torch._dynamo.config.patch(**held):
+            return fast(*args)
+
+    return step
