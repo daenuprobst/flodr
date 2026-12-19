@@ -9,6 +9,9 @@ from sklearn.decomposition import PCA
 
 from .device import default_device
 
+# leading axes that a start plane can combine
+N_HEAD = 50
+
 
 def preprocess(
     X, n_components=50, seed=0, return_inverse=False, return_transform=False, whiten=1.0
@@ -31,6 +34,69 @@ def preprocess(
         )
 
     return out[0] if len(out) == 1 else tuple(out)
+
+
+class Axes(torch.nn.Module):
+    # PCA as an exact bijection: scores of unit variance, the k the map starts from first
+    # and the least informative last. The basis is kept as Householder reflections, so wide
+    # inputs need no square matrix; inputs under pad columns get k zero columns at the end
+    def __init__(self, X, k, n_lead, floor=1e-12, pad=30, start=None):
+        # floor: least sd of an axis, as new points can vary where the data do not. start:
+        # from the head's scores to an orthogonal matrix whose first k columns span the
+        # start plane, None for the leading axes
+        super().__init__()
+        n, d = X.shape
+        self.n_pad = k if d < pad else 0
+        # float64, in chunks to bound memory
+        chunks = X.split(max(1, 2**22 // d))
+        mean = sum(v.double().sum(0) for v in chunks) / n
+
+        def total(f):
+            return sum(f(v.double() - mean) for v in chunks)
+
+        m = min(n, d, n_lead + k)
+        V = torch.randn(d, m, dtype=torch.float64, device=X.device)
+
+        # subspace iteration; not torch.svd_lowrank, as the last digits of an SVD depend on
+        # where its workspace lies in memory, those of QR and eigh do not
+        for _ in range(5):
+            V = torch.linalg.qr(total(lambda v: v.T @ (v @ V)))[0]
+
+        V = V @ torch.linalg.eigh(total(lambda v: (z := v @ V).T @ z))[1].flip(1)
+        s = total(lambda v: ((v @ V) ** 2).sum(0)).sqrt()
+        # the axes beyond V share what is left of the variance
+        rest = (total(lambda v: (v**2).sum()) - (s**2).sum()) / max(1, d - m)
+        var = torch.cat([s**2, rest.expand(d - m)]).clamp_min(0).div(n)
+        reflectors, tau = torch.geqrf(V)
+        n_head = max(1, min(N_HEAD, d + self.n_pad - k))
+        self.register_buffer("mean", mean)
+        self.register_buffer("sd", var.sqrt().clamp_min(floor))
+        self.register_buffer("reflectors", reflectors)
+        self.register_buffer("tau", tau)
+        self.register_buffer("R", torch.eye(n_head, dtype=V.dtype, device=X.device))
+
+        if start:
+            self.R.copy_(torch.as_tensor(start(self.coords(X)[:, :n_head])))
+
+    def _rotated(self, Z, R):
+        h = len(R)
+
+        return torch.cat([Z[:, :h] @ R.to(Z.dtype), Z[:, h:]], 1)
+
+    def coords(self, X):
+        Xc = (X.double() - self.mean).T
+        Z = torch.ormqr(self.reflectors, self.tau, Xc, transpose=True).T / self.sd
+
+        return torch.nn.functional.pad(self._rotated(Z, self.R), (0, self.n_pad))
+
+    def units(self, Z):
+        # the first scores back on the principal axes, in the units of the data
+        return self._rotated(Z, self.R.T) * self.sd[: Z.shape[1]].to(Z.dtype)
+
+    def raw(self, Z):
+        U = self.units(Z[:, : len(self.sd)].double()).T
+
+        return torch.ormqr(self.reflectors, self.tau, U).T + self.mean
 
 
 # a class rather than closures, so a fitted model pickles
