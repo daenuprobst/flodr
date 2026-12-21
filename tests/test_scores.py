@@ -1,5 +1,5 @@
-# What the training compares a map with, against exact values: neighbour searches, sums over pairs,
-# geodesics and distance orders.
+# The map scores that the training follows, against exact ones: neighbour searches, sums over pairs,
+# errors and their gradients, and geodesics.
 
 import numpy as np
 import pytest
@@ -9,13 +9,20 @@ from scipy.sparse.csgraph import shortest_path
 from scipy.spatial import cKDTree
 from scipy.spatial.distance import pdist
 from scipy.stats import spearmanr
+from sklearn.manifold import trustworthiness
 
 import flodr.scores as fs
 from flodr.data import knn_query
-from flodr.scores import PairBlocks, Target
+from flodr.scores import Neighbourhoods, PairBlocks, Target
 
 GPU = pytest.mark.skipif(not torch.cuda.is_available(), reason="no GPU")
 DEVICES = ["cpu", pytest.param("cuda", marks=GPU)]
+
+
+def blobs(n, d, k=4, seed=0):
+    rng = np.random.default_rng(seed)
+    c = rng.normal(size=(k, d)) * 4
+    return (c[rng.integers(0, k, n)] + rng.normal(size=(n, d))).astype(np.float32)
 
 
 def scene():
@@ -140,6 +147,119 @@ def test_rank_loss_of_few_distances():
             y = (y - 0.1 * (1 - t / 300) * g).detach()
 
         assert spearmanr(pdist(X), pdist(y)).statistic > 0.95
+
+
+def recall(X, Y, k=10):
+    a, b = (cKDTree(v).query(v, k=k + 1)[1][:, 1:] for v in (X, Y))
+    return np.mean([len(set(p) & set(q)) for p, q in zip(a, b)]) / k
+
+
+def doublings(X, Y, k=10):
+    # how far down the list of a point's neighbours in X its k nearest in Y stand, in doublings of
+    # k, as a share of the most there can be
+    a, b = (np.linalg.norm(v[:, None] - v[None], axis=2) for v in (X, Y))
+    rank, near = a.argsort(1).argsort(1), b.argsort(1)[:, 1 : k + 1]
+    rank = np.take_along_axis(rank, near, 1)
+    return np.log(np.maximum(rank / k, 1)).mean() / np.log(len(X) / k)
+
+
+def evaluated(X, Y):
+    # all points of X with their neighbours on the map Y, and the errors there
+    view = Neighbourhoods(target(X), 0)
+    view.resample()
+    return view, view.evaluate(torch.as_tensor(Y))
+
+
+def test_errors_are_the_scores():
+    X = blobs(900, 8, 5)
+    noise = np.random.default_rng(0).normal(size=(900, 2)).astype(np.float32)
+    Y = X[:, :2] + 0.3 * noise
+    view, err = evaluated(X, Y)
+    want = 1 - np.mean([recall(X, Y, k) for k in range(1, 16)])
+    np.testing.assert_allclose(err, [want, doublings(X, Y), doublings(Y, X)], atol=5e-3)
+    assert float(view.lost) == pytest.approx(1 - recall(X, Y), abs=1e-6)
+    # few doublings are few false neighbours
+    assert trustworthiness(X, Y) > trustworthiness(X, noise)
+    assert doublings(X, Y) < doublings(X, noise)
+
+
+def noisy_view():
+    X = blobs(500, 8, 5)
+    noise = np.random.default_rng(0).normal(size=(500, 2)).astype(np.float32)
+    Y = torch.as_tensor(X[:, :2] + noise)
+    return evaluated(X, Y)[0], Y
+
+
+def is_scale_free(g, Y):
+    # the errors are counts, so none of them just shrinks or widens the map
+    return abs(float((g * Y).sum())) < 0.02 * float(g.norm() * Y.norm())
+
+
+@pytest.mark.parametrize("w", [(1.0, 0.0), (0.0, 1.0)], ids=["recall", "false"])
+def test_recall_grad(w):
+    view, Y = noisy_view()
+    sizes, tau, i = (1, 3, 6, 11), 0.15, view.anchor
+
+    def smooth(y):
+        # a point counts as inside as far as it lies nearer than the k-th nearest
+        log = (y[i, None] - y[view.both]).norm(dim=2).log()
+        near, true, total = log[:, :40], log[:, 40:], 0
+
+        for a, k in enumerate(sizes):
+            x = [(log[:, k - 1 : k] - v) / tau for v in (near, true[:, :k])]
+            near_in, true_in = (v / (1 + v.abs()) for v in x)
+            false = w[0] / 2 * (view.rank > k)
+            false = false + w[1] * (view.rank / k).clamp_min(1).log() / np.log(500 / k)
+            false = false * (near <= log[:, 2 * k - 1 : 2 * k])
+            cost = (false * near_in).sum() - w[0] / 2 * true_in.sum()
+            total = total + 2**a / 15 * cost / (2 * k * 500)
+
+        return total
+
+    y = Y.clone().requires_grad_()
+    want = torch.autograd.grad(smooth(y), y)[0]
+    got = view.recall_grad(Y, torch.tensor(sizes).float(), tau, torch.tensor(w))
+    torch.testing.assert_close(got, want, atol=1e-7, rtol=1e-3)
+    assert is_scale_free(got, Y)
+
+
+def test_crowding_grad():
+    # the points nearer than a true neighbour, as a ramp from 0.9 to 1.1 of its distance. A lost
+    # neighbour has 10 or more of them and costs by the log of their number
+    view, Y = noisy_view()
+    y, i, k = Y.clone().requires_grad_(), view.anchor, view.k
+    reach = (y[i] - y[view.true[:, 0]]).norm(dim=1)
+    d = torch.cdist(y[i], y, compute_mode="donot_use_mm_for_euclid_dist")
+    r0 = reach.detach()
+    rank = view.count_inside(Y, r0**2, i) + 1
+    ramp = 0.1 + (reach - r0)[:, None] / r0[:, None] + 1 - d / r0[:, None]
+    count = (ramp / 0.2).clamp(0, 1).sum(1)
+    loss = (count * (rank > k) / rank).sum() / np.log(500 / k) / 500
+    want = torch.autograd.grad(loss, y)[0]
+
+    def no_draw(v, Z):
+        return 0 * (v.sum() + Z.sum())
+
+    got = fs.map_grad(y, view.target, [view], torch.tensor([1.0]), no_draw)
+    torch.testing.assert_close(got, want, atol=2e-6, rtol=2e-2)
+    assert is_scale_free(got, Y)
+
+
+@pytest.mark.parametrize("pull", [4, 0.1])
+def test_repulsion_holds_the_size_of_the_map(pull):
+    X = blobs(500, 8, 5)
+    t = target(X)
+    i, j = torch.arange(500).repeat_interleave(10), t.idx[:, :10].flatten()
+
+    def draw(y, Z):
+        p = 1 / (1 + fs.pair_sq(y, i, j))
+        neg = torch.log(p + Z[i]) + torch.log(p + Z[j])
+        return -pull * torch.log(p).sum() + 0.5 * neg.sum()
+
+    y = torch.as_tensor(9 * X[:, :2]).requires_grad_()
+    g = fs.map_grad(y, t, [], [], draw)
+    out = y.detach() - y.detach().mean(0)
+    assert abs(float((g * out).sum() / g.norm() / out.norm())) < 1e-5
 
 
 def test_components():

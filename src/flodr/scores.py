@@ -8,13 +8,20 @@ from scipy.spatial import cKDTree
 
 from .device import compiled
 
-# neighbours in the geodesic graph, and in the lists of true neighbours
+# neighbours in trustworthiness, continuity and the geodesic graph, and in the lists of true
+# neighbours
 K_SCORE, K_LIST = 10, 20
+# recall is averaged over neighbourhoods of 1 to K_MAX points; a step takes one size from
+# each octave: 1, 2-3, 4-7, 8-15
+OCTAVES = 4
+K_MAX = 2**OCTAVES - 1
 # pairs per step and in the pools they come from, geodesic sources, bins of the rank loss
 N_PAIRS, POOL, SOURCES, BINS = 50_000, 2**21, 512, 100
-# geodesics run on at most this many points, and sums over the pairs of a larger map sample
-# the far ones
+# geodesics run on at most this many points and larger data is also scored in random parts of
+# this size; sums over the pairs of a larger map sample the far ones
 PART = 10_000
+# neighbour lists of random parts kept for reuse
+N_DRAWS = 8
 
 
 def _ring(d2, t2):
@@ -327,6 +334,7 @@ class Target:
         self.comp_size = torch.bincount(self.comp)
         self._init_geodesics(dist, idx)
         self._init_pools()
+        self._init_rank_table()
 
     def _init_geodesics(self, dist, idx):
         # from some sources to all points, or to a random part of larger data
@@ -450,6 +458,23 @@ class Target:
 
         return torch.cat(centre)
 
+    def _init_rank_table(self):
+        # the rank of any point among i's input neighbours, read from i's distances to
+        # reference points: every reference point that is a tenth further down the list
+        dev = self.X.device
+        ref = torch.randperm(self.n, device=dev)[:4096]
+        at = (1.1 ** torch.arange(100, device=dev)).round().long()
+        at = torch.unique(at.clamp_max(len(ref)))
+        self.ref_dist = torch.cat(
+            [
+                torch.cdist(x, self.X[ref]).sort(1).values[:, at - 1]
+                for x in self.X.split(1024)
+            ]
+        )
+        # a point between two of them ranks halfway
+        mid = (at + torch.cat([at[1:], at[-1:] + 1]) - 1) / 2
+        self.ref_rank = torch.cat([at[:1] - 1, mid]) / len(ref)
+
     def knn_within(self, at):
         # the K_LIST nearest neighbours of the points at among themselves, as positions in at
         V, own = self.X_full[at], torch.arange(len(at), device=at.device)
@@ -464,3 +489,193 @@ class Target:
             dist.append((top.values + sq[rows, None]).clamp_min(0).sqrt())
 
         return torch.cat(idx), torch.cat(dist)
+
+    def input_ranks(self, a, cand, true, pop):
+        # the rank of each candidate among the input neighbours of a, of pop points: exact
+        # within the list true, beyond it from the distances to the reference points
+        chunk = max(1, 2**23 // cand.shape[1] // self.X.shape[1])
+        out, sq = [], (self.X**2).sum(1)
+
+        for i, c, t in zip(a.split(chunk), cand.split(chunk), true.split(chunk)):
+            dot = (self.X[c] @ self.X[i][:, :, None])[:, :, 0]
+            d = (sq[i][:, None] + sq[c] - 2 * dot).clamp_min(0).sqrt()
+            far = self.ref_rank[torch.searchsorted(self.ref_dist[i], d)] * pop
+            hit = c[:, :, None] == t[:, None]
+            k = hit.shape[2]
+            rank = (hit * torch.arange(1, k + 1, device=a.device)).sum(2)
+            out.append(torch.where(rank > 0, rank.float(), far.clamp_min(k + 1)))
+
+        return torch.cat(out)
+
+
+class Neighbourhoods:
+    # the points that are scored, with their nearest in the input and on the map: all
+    # points, or with parts > 0 those of that many random parts, each among its own part
+    def __init__(self, target, parts):
+        dev, n = target.idx.device, target.n
+        self.target, self.parts, self.pop = target, parts, n // max(parts, 1)
+        size, k_true = self.pop * max(parts, 1), target.idx.shape[1]
+        k_map, kw = min(2 * K_LIST, self.pop - 1), dict(dtype=torch.int32, device=dev)
+        self.anchor = torch.zeros(size, **kw)
+        # candidates on the map, then the true neighbours
+        self.both = torch.zeros((size, k_map + k_true), **kw)
+        self.cand, self.true = self.both.split([k_map, k_true], 1)
+        self.rank = torch.zeros((size, k_map), device=dev)
+        # which of its K_SCORE true neighbours each point is judged by in a step
+        self.k = min(K_SCORE, k_true)
+        self.pick = torch.zeros(size, dtype=torch.long, device=dev)
+        self.draws = []
+
+    def resample(self):
+        if len(self.draws) == N_DRAWS:
+            # the search within parts is slow, so its lists take turns
+            self.draws.append(self.draws.pop(0))
+            self.anchor.copy_(self.draws[-1][0])
+            self.true.copy_(self.draws[-1][1])
+            return
+
+        order = torch.randperm(self.target.n, device=self.anchor.device)
+        self.anchor.copy_(order[: len(self.anchor)])
+
+        if not self.parts:
+            self.true.copy_(self.target.idx[self.anchor])
+            return
+
+        for at, true in zip(self.anchor.split(self.pop), self.true.split(self.pop)):
+            true.copy_(at[self.target.knn_within(at)[0]])
+
+        self.draws.append((self.anchor.clone(), self.true.clone()))
+
+    def count_inside(self, Y, t2, a):
+        # how many of the pop points lie nearer to the points a than the root of t2
+        cols = [c.contiguous() for c in Y.unbind(1)]
+        rows = [c.contiguous() for c in Y[a].unbind(1)]
+        w = torch.ones(len(Y), device=Y.device)
+        refs = (cols, self.target.ids, w)
+
+        return _over_pairs(pair_sums, (rows, a.int(), [t2]), refs)[2] * (
+            self.pop / len(Y)
+        )
+
+    def evaluate(self, Y):
+        # searches the map and returns three errors: 1 - recall averaged over the sizes of
+        # the neighbourhoods, and how far false neighbours rank in the input and lost ones
+        # on the map, in doublings of the K_SCORE nearest
+        k = self.k
+
+        if self.parts:
+            for at, cand in zip(self.anchor.split(self.pop), self.cand.split(self.pop)):
+                cand.copy_(at[map_knn(Y[at], cand.shape[1])])
+        else:
+            self.cand.copy_(map_knn(Y, self.cand.shape[1])[self.anchor])
+
+        self.rank.copy_(
+            self.target.input_ranks(self.anchor, self.cand, self.true, self.pop)
+        )
+        # counting around some points is enough
+        some = slice(0, 10_000 if Y.is_cuda else 1_000)
+        i = self.anchor[some].repeat_interleave(k)
+        j = self.true[some, :k].flatten()
+        false = self.rank[:, :k]
+        lost = self.count_inside(Y, pair_sq(Y, i, j), i) + 1
+
+        def doublings(rank):
+            return (rank / k).clamp_min(1).log().mean() / math.log(self.pop / k)
+
+        self.lost = (false > k).float().mean()
+        # a pair counts in every neighbourhood from the larger of its two ranks on, by
+        # 1 / size
+        c = torch.arange(1, min(K_MAX, self.true.shape[1]) + 1, device=Y.device)
+        worth = (1 / c).flip(0).cumsum(0).flip(0) / len(c)
+        later = torch.maximum(self.rank[:, : len(c)], c)
+        kept = worth[later.clamp_max(len(c)).long() - 1] * (later <= len(c))
+
+        return torch.stack([1 - kept.sum(1).mean(), doublings(false), doublings(lost)])
+
+    def recall_grad(self, Y, sizes, tau, w):
+        # the gradient of the first two errors in smooth form, at weights w. sizes: one
+        # neighbourhood size per octave, which stands for all of it; tau: softness of
+        # "nearer than the k-th neighbour" in log distance
+        n, m, G = *self.cand.shape, torch.zeros_like(Y)
+
+        # in chunks, as the vectors to all these points take the most memory of a step
+        for i, j, rank in zip(
+            *(v.split(2**14) for v in (self.anchor, self.both, self.rank))
+        ):
+            diff = take(Y, i)[:, None] - take(Y, j)
+            d2 = (diff**2).sum(2).clamp_min(1e-12)
+            log, pull = d2.log() / 2, torch.zeros_like(d2)
+            true = torch.arange(self.true.shape[1], device=Y.device)
+            order = log[:, :m].argsort(1)
+
+            for a, k in enumerate(sizes.unbind()):
+                kth, outer = (
+                    order.gather(1, (q - 1).long().clamp_max(m - 1).expand(len(i), 1))
+                    for q in (k, 2 * k)
+                )
+                x = (log.gather(1, kth) - log) / tau
+                # a false point inside costs half a place and by its rank in the input, a
+                # true one inside gains half a place
+                false = w[0] / 2 * (rank > k)
+                false = false + w[1] * (rank / k).clamp_min(1).log() / torch.log(
+                    self.pop / k
+                )
+                near = log[:, :m] <= log.gather(1, outer)
+                gain = (-w[0] / 2 * (true < k)).expand(len(i), -1)
+                cost = torch.cat([false * near, gain], 1)
+                # 1 / (1 + |x|)^2 has a heavy tail, so a neighbour far outside still feels it
+                f = 2**a / K_MAX * cost / (1 + x.abs()) ** 2 / (2 * k * n * tau)
+                # the k-th neighbour sets the radius and takes the opposite pull, so the
+                # error depends on ratios of distances and cannot shrink the map
+                pull.sub_(f).scatter_add_(1, kth, f.sum(1, True))
+
+            diff *= (pull / d2)[:, :, None]
+            G.index_add_(0, i, diff.sum(1))
+            G.index_add_(0, j.flatten(), diff.flatten(0, 1), alpha=-1)
+
+        return G
+
+    def reach(self, Y):
+        # the distance of each point to one of its true neighbours, 0 outside the sample
+        j = self.true.gather(1, self.pick[:, None])[:, 0]
+
+        return Y.new_zeros(len(Y)).scatter(0, self.anchor, pair_dist(Y, self.anchor, j))
+
+    def crowding(self, reach, inside, w):
+        # what a point between another and its true neighbour costs, at weight w: the
+        # neighbour moves in, as strongly as points lie per unit of distance out there, and
+        # those in between move out
+        part = self.pop / self.target.n
+        inside = part * inside + 1
+        cost = w * part * (inside > self.k) / inside / math.log(self.pop / self.k)
+
+        return cost / len(self.anchor) / (0.2 * reach).clamp_min(1e-9)
+
+
+def map_grad(Y, target, views, w, draw):
+    # the gradient of draw(Y, Z), with Z each point's sum of 1 / (1 + d^2) over the others,
+    # and of the crowding errors of the views at weights w: one pass over the pairs for the
+    # sums, a second one for the forces
+    y = [v.contiguous() for v in Y.detach().unbind(1)]
+    reach = [v.reach(Y) for v in views]
+    t2 = [r.detach() ** 2 for r in reach]
+    rows, refs = (y, target.ids, t2), (y, target.ids)
+    Z, dZ, *counts = target.blocks.sum(pair_sums, rows, refs)
+    Z.requires_grad_()
+    c = [
+        v.crowding(r.detach(), inside, u)
+        for v, r, inside, u in zip(views, reach, counts[::2], w)
+    ]
+    gY, gZ = torch.autograd.grad(draw(Y, Z), [Y, Z])
+    # the repulsion is scaled to hold the size of the map against the attraction; a force
+    # from outside would do so too, but throw out the points at the edge
+    out = (gY * (Y.detach() - Y.detach().mean(0))).sum()
+    gZ = gZ * (out / (2 * (gZ * dZ).sum()).clamp_min(1e-30)).clamp_min(0)
+
+    if c:
+        crowd = sum((v * ring * r).sum() for v, ring, r in zip(c, counts[1::2], reach))
+        gY = gY + torch.autograd.grad(crowd, Y)[0]
+
+    args = (y, gZ, t2, c)
+
+    return gY + torch.stack(target.blocks.sum(pair_forces, args, args), 1)
