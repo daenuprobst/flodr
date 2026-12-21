@@ -9,7 +9,7 @@ from .data import (
 )
 from .device import default_device, native_bf16, perf_cores
 from .estimator import FloDR
-from .model import Coupling, Flow
+from .model import Flow
 from .train import TrainConfig, raw_recipe, train_flodr
 from . import viz
 
@@ -19,7 +19,6 @@ __all__ = [
     "plot_audit",
     "AuditResult",
     "Flow",
-    "Coupling",
     "TrainConfig",
     "train_flodr",
     "raw_recipe",

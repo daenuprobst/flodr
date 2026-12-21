@@ -1,0 +1,130 @@
+# The terms of the training on small scenes, each by what a step against its gradient does to a map,
+# and the density, on data whose law is known.
+
+import numpy as np
+import pytest
+import torch
+from scipy.stats import kstest
+
+import flodr.train as ft
+from flodr.data import Axes, fuzzy_graph, knn_query
+from flodr.model import N_LEAD, Flow
+from flodr.scores import Target, pair_dist, pair_sq, rank_loss
+from flodr.train import TrainConfig, Trainer
+
+from test_scores import scene
+
+GPU = pytest.mark.skipif(not torch.cuda.is_available(), reason="no GPU")
+
+
+def trainer_of(X, **kw):
+    # before its first step
+    torch.manual_seed(0)
+    X = torch.as_tensor(X)
+    dist, idx = knn_query(X, 30)
+    axes = Axes(X, 2, N_LEAD)
+    x, target = axes.coords(X).float(), Target(X, dist.float(), idx, X)
+    edges = fuzzy_graph(dist[:, :15], idx[:, :15])
+    return Trainer(Flow(axes, 2), x, target, edges, TrainConfig(device="cpu", **kw))
+
+
+def test_global_loss():
+    X, _, which = scene()
+    trainer = trainer_of(X)
+    trainer.draw()
+    y = (3 * trainer.Y + torch.randn(len(X), 2)).requires_grad_()
+
+    # between components it only moves, rotates and scales them
+    z = trainer.rigid(y)
+    torch.testing.assert_close(z, y)
+    g = torch.autograd.grad((z * torch.randn(len(X), 2)).sum(), y)[0]
+
+    for c in range(3):
+        v, b = y.detach()[which == c], g[which == c].reshape(-1, 1)
+        v = v - v.mean(0)
+        move = torch.eye(2).repeat(len(v), 1)
+        turn = torch.stack([-v[:, 1], v[:, 0]], 1)
+        A = torch.cat([move, v.reshape(-1, 1), turn.reshape(-1, 1)], 1)
+        assert (A @ torch.linalg.lstsq(A, b).solution - b).norm() < 1e-3 * b.norm()
+
+    # a small step against the gradient lowers the error within components and over all pairs
+    loss, err = trainer.global_loss(y)
+    g = torch.autograd.grad(loss, y)[0]
+    y = y.detach()
+    better = y - 0.02 * g / g.norm(dim=1).median()
+    assert trainer.global_loss(better)[1] < err
+    i, j, u = trainer.target.pairs
+    before, after = (rank_loss(pair_dist(v, i, j), u)[1] for v in (y, better))
+    assert after < before
+
+
+def test_density_term():
+    # up the slope of its correlation a map takes on the widths of four blobs
+    rng = np.random.default_rng(0)
+    lab = rng.integers(0, 4, 400)
+    sd = np.array([0.3, 1.0, 2.0, 4.0])[lab, None]
+    X = rng.normal(size=(4, 20))[lab] * 8 + rng.normal(size=(400, 20)) * sd
+    trainer = trainer_of(X.astype(np.float32), w_dens=1.0)
+    i, j, _ = trainer.edges
+    y = torch.randn(400, 2, requires_grad=True)
+
+    for _ in range(200):
+        corr = trainer.neighbour_radii(pair_sq(y, i, j)) @ trainer.log_radii
+        g = torch.autograd.grad(corr, y)[0]
+        y.data += 0.02 * g / g.norm(dim=1).mean()
+
+    def radii(Z):
+        d = np.linalg.norm(Z[i] - Z[j], axis=1)
+        return np.log(np.bincount(i, d, 400) + np.bincount(j, d, 400))
+
+    count = np.log(np.bincount(i, minlength=400) + np.bincount(j, minlength=400))
+    a, b = radii(X) - count, radii(y.detach().numpy()) - count
+    assert np.corrcoef(a, b)[0, 1] > 0.9
+
+
+def density_of(X, n):
+    # fitted to the first n rows of X; its coordinates of these and of the others
+    axes = Axes(X[:n], 2, N_LEAD, pad=0)
+    flow, x = Flow(axes, 2), axes.coords(X).float().split(n)
+
+    with torch.no_grad():
+        y = flow.encode(flow.split(x[0])[0])
+        flow.gap.copy_(knn_query(y, 1)[0].median())
+
+    ft.fit_density(flow, x[0], 300, 0.008, batch=256)
+    return flow, *x
+
+
+@torch.no_grad()
+def test_density_does_not_memorise():
+    # 18 directions of noise that say nothing about the position: fitted points are hardly more
+    # likely than new ones
+    torch.manual_seed(0)
+    X = torch.randn(1200, 20)
+    X[:, :2] *= 5
+    with torch.enable_grad():
+        flow, old, new = density_of(X, 600)
+
+    lp_old, lp_new = (float(flow.log_prob_parts(x)[1].mean()) for x in (old, new))
+    assert lp_new > -21.2 and lp_old - lp_new < 1.7
+
+
+def test_density_of_noise_of_all_sizes():
+    # noise whose size differs from point to point: new points rank evenly among draws, the quiet
+    # ones like the loud ones
+    torch.manual_seed(0)
+    X = torch.randn(2400, 20)
+    X[:, :2] *= 5
+    X[:, 2:] *= torch.randn(2400, 1).exp()
+    flow, _, new = density_of(X, 1800)
+
+    with torch.no_grad():
+        y, own, _, _ = flow.log_prob_parts(new)
+        law = flow.decode(y)
+        below = [
+            flow.residual_log_prob(law, flow.sample_residual(y)) < own
+            for _ in range(99)
+        ]
+
+    ranks = torch.stack(below).double().mean(0)
+    assert kstest(ranks, "uniform").statistic < 0.1

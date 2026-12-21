@@ -2,14 +2,13 @@ import math
 
 import numpy as np
 import torch
-from scipy.linalg import null_space
 from scipy.optimize import curve_fit
 from scipy.sparse import coo_matrix
 from sklearn.decomposition import PCA
 
 from .device import default_device
 
-# leading axes that a start plane can combine
+# leading axes the start plane is chosen in
 N_HEAD = 50
 
 
@@ -99,71 +98,6 @@ class Axes(torch.nn.Module):
         return torch.ormqr(self.reflectors, self.tau, U).T + self.mean
 
 
-# a class rather than closures, so a fitted model pickles
-class Whitening:
-    def __init__(self, pca, n_head, head_mu, head_sd, tail_v, tail_sd):
-        self.pca, self.n_head = pca, n_head
-        self.head_mu, self.head_sd = head_mu, head_sd
-        self.tail_v, self.tail_sd = tail_v, tail_sd
-
-    def to_raw(self, Zn):
-        Zn = np.asarray(Zn, dtype=np.float32)
-        head = Zn[:, : self.n_head] * self.head_sd + self.head_mu
-        tail = Zn[:, self.n_head :] * self.tail_sd
-
-        return (
-            self.pca.mean_ + head @ self.pca.components_ + tail @ self.tail_v.T
-        ).astype(np.float32)
-
-    def to_coords(self, Xn):
-        Xn = np.asarray(Xn, dtype=np.float32)
-        head = (self.pca.transform(Xn) - self.head_mu) / self.head_sd
-        tail = ((Xn - self.pca.mean_) @ self.tail_v) / self.tail_sd
-
-        return np.hstack([head, tail]).astype(np.float32)
-
-
-# R is orthogonal, so to_raw undoes the rotation and the inverse stays exact
-class RotatedWhitening:
-    def __init__(self, whitening, R):
-        self.whitening, self.R = whitening, np.asarray(R, dtype=np.float32)
-        self.n_head = self.R.shape[0]
-
-    def to_raw(self, Zn):
-        Zn = np.asarray(Zn, dtype=np.float32)
-        h = self.n_head
-
-        return self.whitening.to_raw(np.hstack([Zn[:, :h] @ self.R.T, Zn[:, h:]]))
-
-    def to_coords(self, Xn):
-        Z = self.whitening.to_coords(Xn)
-        h = self.n_head
-
-        return np.hstack([Z[:, :h] @ self.R, Z[:, h:]]).astype(np.float32)
-
-
-def raw_coords(X, n_components=50, seed=0):
-    X = np.asarray(X, dtype=np.float32)
-
-    # PCA cannot return more components than it has samples
-    n_head = min(n_components, X.shape[1] - 1, X.shape[0] - 1)
-
-    pca = PCA(n_components=n_head, svd_solver="randomized", random_state=seed).fit(X)
-
-    tail_v = null_space(pca.components_).astype(np.float32)
-    proj = pca.transform(X)
-
-    tail = (X - pca.mean_) @ tail_v
-
-    head_mu, head_sd = proj.mean(0), proj.std(0) + 1e-9
-    tail_sd = np.maximum(tail.std(0), 1e-2 * tail.std(0).max() + 1e-12)
-
-    Z = np.hstack([(proj - head_mu) / head_sd, tail / tail_sd]).astype(np.float32)
-    wh = Whitening(pca, n_head, head_mu, head_sd, tail_v, tail_sd)
-
-    return Z, wh.to_raw, wh.to_coords
-
-
 def knn_query(X, k, Q=None, extra=16, cells=2**25):
     # the k nearest rows of X for each row of Q, or for X itself without self. fp32 GEMM on
     # centred data picks k + extra candidates, re-ranked in float64; ties in index order
@@ -217,6 +151,20 @@ def fuzzy_graph(dist, idx, n_iter=64):
 
 def _tensor(X, device=None):
     return torch.as_tensor(np.ascontiguousarray(X, np.float32), device=device)
+
+
+def raw_coords(X, n_components=50, seed=0):
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(seed)
+        axes = Axes(_tensor(X), 0, n_components)
+
+    def to_raw(Z):
+        return axes.raw(_tensor(Z)).float().numpy()
+
+    def to_coords(Xn):
+        return axes.coords(_tensor(Xn)).float().numpy()
+
+    return to_coords(X), to_raw, to_coords
 
 
 def knn_search(Xp, k, exact=None, device=None, info=None):

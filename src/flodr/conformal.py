@@ -5,46 +5,37 @@ import torch
 from scipy.spatial import cKDTree
 
 
-def _dev(est):
-    return next(est.flow_.parameters()).device
+def _draws(flow, y, n_draws, gen):
+    # draw-major rows, so a reshape to (n_draws, len(y), .) lines them up
+    y = y.repeat(n_draws, 1)
+    x = flow.inverse(torch.cat([y, flow.sample_residual(y, gen)], 1))
+    # cells are scored with zeros in the padding columns, so a draw is scored as the input
+    # row it becomes; on a padded fit it re-embeds near y, not at it
+    row = x.clone()
+    row[:, len(flow.axes.sd) :] = 0
+
+    return x, flow.log_prob_parts(row)[1].view(n_draws, -1)
 
 
-def _l_and_y(flow, z):
-    # l = log p(x) - log p(y) in whitened coordinates; the whitening is linear, so it
-    # shifts every l by one constant and moves no threshold
-    out, logdet = flow.forward_with_logdet(z)
-    y = out[:, : flow.k]
-
-    return flow.base_log_prob(out) + logdet - flow.cond.y_log_prob(y), y
-
-
-def fibre_score(est, X, chunk=8192, noised=False):
-    # noised adds one draw of the input noise the density is fitted under
+def fibre_score(est, X, chunk=None, noised=False):
+    # log p(r | y) and y; chunk and noised are accepted for older code, as the density is not
+    # fitted under input noise any more
     est._need_density()
-    z_all = np.ascontiguousarray(est._to_coords(np.asarray(X, np.float32)), np.float32)
+    flow = est.flow_
 
-    if noised:
-        z_all = np.ascontiguousarray(est._noised(z_all), np.float32)
-    flow, dev = est.flow_, _dev(est)
-    l_out = np.empty(len(z_all))
-    y_out = np.empty((len(z_all), flow.k), np.float32)
+    def score(x):
+        y, lp_r, *_ = flow.log_prob_parts(flow.axes.coords(x))
 
-    with torch.no_grad():
-        for s in range(0, len(z_all), chunk):
-            l_b, y_b = _l_and_y(flow, torch.from_numpy(z_all[s : s + chunk]).to(dev))
-            l_out[s : s + chunk] = l_b.cpu().numpy()
-            y_out[s : s + chunk] = y_b.cpu().numpy()
+        return torch.cat([y, lp_r[:, None]], 1)
 
-    return l_out, y_out
+    out = est._run(score, np.ascontiguousarray(X, np.float32))
 
-
-def _sample_r(cond, y, gen):
-    return cond.sample_r(y, gen)
+    return out[:, -1], out[:, :-1].astype(np.float32)
 
 
 def _fibre_chunks(est, Y, n_draws, seed, width):
     est._need_density()
-    flow, dev = est.flow_, _dev(est)
+    flow, dev = est.flow_, est._device
     Y = np.ascontiguousarray(Y, np.float32)
     gen = torch.Generator(device=dev)
     gen.manual_seed(seed)
@@ -53,37 +44,22 @@ def _fibre_chunks(est, Y, n_draws, seed, width):
 
     with torch.no_grad():
         for s in range(0, len(Y), step):
-            c = min(step, len(Y) - s)
-            # draw-major rows, so a reshape to (n_draws, c, .) lines them up
-            yb = torch.from_numpy(Y[s : s + c]).to(dev).repeat(n_draws, 1)
-            z = flow.inverse(torch.cat([yb, _sample_r(flow.cond, yb, gen)], 1))
-            l_d, y_back = _l_and_y(flow, z)
-
-            # cells are scored with zeros in the padding columns, so a draw is scored as
-            # the input row it becomes; on a padded fit it re-embeds near y, not at it
-            if est._n_pad:
-                l_d, _ = _l_and_y(
-                    flow, torch.cat([z[:, : est._d_z], 0 * z[:, est._d_z :]], 1)
-                )
+            y = torch.from_numpy(Y[s : s + step]).to(dev)
+            x, l_d = _draws(flow, y, n_draws, gen)
+            y_back = flow(x)[:, : flow.k]
 
             yield (
                 s,
-                z.cpu().numpy().reshape(n_draws, c, -1),
-                l_d.cpu().numpy().reshape(n_draws, c),
-                y_back.cpu().numpy().reshape(n_draws, c, -1),
+                flow.axes.raw(x).float().cpu().numpy().reshape(n_draws, len(y), -1),
+                l_d.cpu().numpy(),
+                y_back.cpu().numpy().reshape(n_draws, len(y), -1),
             )
 
 
 def sample_fibre(est, Y, n_draws=64, seed=0):
-    # exact draws from p(x|y): r ~ p(r|y), x = f^-1(y, r)
-    Y = np.asarray(Y, np.float32)
-    xs, ls, ys = [], [], []
-
-    for _, z, l_d, y_back in _fibre_chunks(est, Y, n_draws, seed, est.n_features_in_):
-        m, c, d = z.shape
-        xs.append(est._to_raw(z.reshape(m * c, d)).reshape(m, c, -1))
-        ls.append(l_d)
-        ys.append(y_back)
+    # exact draws from p(x|y): r ~ p(r|y), x = f^-1(y, r), with log p(r|y) and where they lie
+    chunks = _fibre_chunks(est, Y, n_draws, seed, est.n_features_in_)
+    _, xs, ls, ys = zip(*chunks)
 
     return np.concatenate(xs, 1), np.concatenate(ls, 1), np.concatenate(ys, 1)
 
@@ -191,10 +167,8 @@ class FibreConformal:
         self.n_bins, self.min_cells = n_bins, min_cells
 
     def fit(self, calib_X):
-        # calibration cells must be held out from the layout and the tail, or q_hat is
-        # too high; one draw of input noise scores them as draws of the fitted law
-        l_cal, y_cal = fibre_score(self.est, calib_X, noised=True)
-        # a slim model keeps the layout's extent but not the layout
+        # calibration cells must be held out from the fit, or q_hat is too high
+        l_cal, y_cal = fibre_score(self.est, calib_X)
         lo, hi = self.est._layout_bounds()
         self.regions_ = MapRegions(lo, hi, self.n_bins, self.min_cells).fit(y_cal)
         reg = self.regions_.labels_
@@ -214,7 +188,7 @@ class FibreConformal:
 
     def contains(self, X):
         # the coverage statement is about cells drawn like the calibration cells
-        l_x, y_x = fibre_score(self.est, X, noised=True)
+        l_x, y_x = fibre_score(self.est, X)
 
         return l_x >= self.threshold(y_x)
 
@@ -224,10 +198,9 @@ class FibreConformal:
         width = getattr(readout, "shape", (0, self.est.n_features_in_))[1]
         lo, hi, kept = [], [], np.empty(len(Y))
 
-        for s, z, l_d, _ in _fibre_chunks(self.est, Y, n_draws, seed, width):
-            m, c, d = z.shape
-            x = self.est._to_raw(z.reshape(m * c, d))
-            v = _apply_readout(x, readout).reshape(m, c, -1)
+        for s, x, l_d, _ in _fibre_chunks(self.est, Y, n_draws, seed, width):
+            m, c, d = x.shape
+            v = _apply_readout(x.reshape(m * c, d), readout).reshape(m, c, -1)
             keep = l_d >= q_hat[s : s + c]
             kept[s : s + c] = keep.mean(0)
             a, b = _kept_quantiles(v, keep, q)

@@ -1,7 +1,9 @@
+import contextlib
 import functools
 import math
 import os
 import re
+import warnings
 
 import torch
 
@@ -87,6 +89,34 @@ def default_threads():
     return max(1, min(counts))
 
 
+@contextlib.contextmanager
+def reproducible(device, threads=None, exact=False):
+    # a CPU fit repeats bit for bit, a GPU fit only when exact, as its compiled kernels sum
+    # in a varying order
+    cuda = torch.device(device).type == "cuda"
+
+    if cuda and not exact:
+        yield
+        return
+
+    # both settings are process-wide, so they are put back afterwards
+    prev_threads = torch.get_num_threads()
+    prev = (
+        torch.are_deterministic_algorithms_enabled(),
+        torch.is_deterministic_algorithms_warn_only_enabled(),
+    )
+    torch.use_deterministic_algorithms(True, warn_only=True)
+
+    if not cuda:
+        torch.set_num_threads(threads or default_threads())
+
+    try:
+        yield
+    finally:
+        torch.set_num_threads(prev_threads)
+        torch.use_deterministic_algorithms(prev[0], warn_only=prev[1])
+
+
 def compiled(fn):
     from torch._inductor import config
 
@@ -106,3 +136,51 @@ def compiled(fn):
             return fast(*args)
 
     return step
+
+
+class StepGraphs:
+    # the training step as one CUDA graph per phase; the first steps of a phase run eagerly
+    # and count as its own
+    def __init__(self, body, params, warmup=3):
+        self.body, self.params, self.warmup = body, params, warmup
+        self.graphs, self.done = {}, {}
+        self.pool = torch.cuda.graph_pool_handle()
+        self.stream = torch.cuda.Stream()
+
+    def __call__(self, phase):
+        if phase in self.graphs:
+            self.graphs[phase].replay()
+            return
+
+        for p in self.params:
+            p.grad = None
+
+        if self.done.get(phase, 0) < self.warmup:
+            self.stream.wait_stream(torch.cuda.current_stream())
+
+            with torch.cuda.stream(self.stream):
+                self.body(*phase)
+
+            torch.cuda.current_stream().wait_stream(self.stream)
+            self.done[phase] = self.done.get(phase, 0) + 1
+            return
+
+        graph = torch.cuda.CUDAGraph()
+
+        try:
+            with torch.cuda.graph(graph, pool=self.pool):
+                self.body(*phase)
+        except RuntimeError as err:
+            warnings.warn(
+                f"the step could not be captured as a CUDA graph ({err}); the fit "
+                "continues without",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            self.warmup = math.inf
+
+            return self(phase)
+
+        # the capture records without executing
+        self.graphs[phase] = graph
+        graph.replay()

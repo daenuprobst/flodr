@@ -12,9 +12,7 @@ dependencies = [
     "scikit-learn>=1.6",
     "matplotlib>=3.7",
     "torch>=2.1",
-    "typing-extensions>=4.15",
     "tqdm>=4.66",
-    "threadpoolctl>=3.1",
 ]
 
 [project.optional-dependencies]
@@ -82,3 +80,5 @@ select = ["E4", "E7", "E9", "F"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# training steps without a finite gradient fail a test
+filterwarnings = ["error:.*had no finite gradient:RuntimeWarning"]

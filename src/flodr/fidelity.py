@@ -6,28 +6,9 @@ import numpy as np
 import torch
 from scipy.stats import beta
 
-from .conformal import _sample_r
-
-
-def _dev(est):
-    return next(est.flow_.parameters()).device
-
-
-def _raw_affine(est):
-    # _to_raw is affine, z A + b; padding columns get zero rows, as _to_raw drops them
-    d = est.flow_.d
-    b = est._to_raw(np.zeros((1, d), np.float32))[0].astype(np.float64)
-    A = est._to_raw(np.eye(d, dtype=np.float32)).astype(np.float64) - b
-
-    return A, b
-
-
-def _raw_map(est, dev):
-    A, b = _raw_affine(est)
-    A = torch.as_tensor(A, dtype=torch.float32, device=dev)
-    b = torch.as_tensor(b, dtype=torch.float32, device=dev)
-
-    return lambda z: z @ A + b
+from .conformal import _draws
+from .model import BASE_WIDTH
+from .train import fit_density
 
 
 def _rank(below, ties, n, rng):
@@ -71,38 +52,60 @@ def band(u, margin=0.1, alpha=0.05):
     )
 
 
-def _split_tail(est, rng):
-    # a tail refitted on half the cells, and the other half to certify it on
-    perm = rng.permutation(len(est._coords))
-    fold_a, fold_b = perm[: len(perm) // 2], perm[len(perm) // 2 :]
-    flow = copy.deepcopy(est.flow_)
-    flow._density_args = None
-    flow.tail, flow._cond = torch.nn.ModuleList(), None
-    flow.fit_cond_tail_cv(
-        est._coords[fold_a],
-        seed=est._seed,
-        noise_sd=est._density_sd(),
-        **getattr(flow, "_tail_kw", {}),
-    )
+def _refitted(est, X):
+    # the model with its density fitted to the cells X alone
+    est, axes = copy.copy(est), est.flow_.axes
+    est.flow_ = flow = copy.deepcopy(est.flow_).float()
+    # the axes stay in double precision
+    flow.axes = axes
+    torch.manual_seed(est._seed)
+    x = axes.coords(torch.as_tensor(X, device=est._device)).float()
+    fit_density(flow, x, est._cfg.inverse_iters, est._cfg.inverse_lr)
+    flow.double()
 
-    return flow, est._coords[fold_b]
+    return est
 
 
 @torch.no_grad()
-def _map_ranks(est, cond, lp_cell, rng, n_draws=20_000):
-    # ranks of log p(y) among draws of the map density
-    kw = dict(device=cond.ymu.device, generator=torch.Generator(cond.ymu.device))
-    kw["generator"].manual_seed(est._seed + 43)
-    w = torch.softmax(cond.ylogw, 0)
-    comp = torch.multinomial(w, n_draws, replacement=True, generator=kw["generator"])
-    y = cond.ymu[comp] + torch.exp(0.5 * cond.ylogvar[comp]) * torch.randn(
-        (n_draws, cond.ymu.shape[1]), **kw
-    )
-    lp = np.sort(cond.y_log_prob(y).cpu().numpy())
-    below = np.searchsorted(lp, lp_cell, side="left")
-    ties = np.searchsorted(lp, lp_cell, side="right") - below
+def _fibre_ranks(est, X, n_draws, chunk=512):
+    # y, log p(y) and the rank of log p(r | y) among n_draws draws from the same fibre
+    flow, dev, out = est.flow_, est._device, []
+    gen = torch.Generator(device=dev)
+    gen.manual_seed(est._seed + 31)
+    rng = np.random.default_rng(est._seed + 37)
 
-    return _rank(below, ties, n_draws, rng)
+    for i in range(0, len(X), chunk):
+        x = torch.as_tensor(X[i : i + chunk], device=dev)
+        y, own, lp_y, _ = flow.log_prob_parts(flow.axes.coords(x))
+        drawn = _draws(flow, y, n_draws, gen)[1]
+        below, ties = (drawn < own).sum(0), (drawn == own).sum(0)
+        u = _rank(below.cpu().numpy(), ties.cpu().numpy(), n_draws, rng)
+        out.append((y.cpu().numpy(), lp_y.cpu().numpy(), u))
+
+    return tuple(np.concatenate(v) for v in zip(*out))
+
+
+@torch.no_grad()
+def _map_ranks(est, lp_cell, rng, n_draws=2**17):
+    # ranks of log p(y) among draws of its normal base, weighted by the height of the map
+    flow, dev = est.flow_, est._device
+    gen = torch.Generator(device=dev)
+    gen.manual_seed(est._seed + 43)
+    v = torch.randn(n_draws, flow.k, dtype=torch.float64, device=dev, generator=gen)
+    lp, w = [], []
+
+    for y in (flow.map_mean + BASE_WIDTH * flow.map_sd * v).split(2**14):
+        w.append(flow.map_height(y))
+        lp.append(flow.map_log_prob(y, w[-1]))
+
+    lp = torch.cat(lp).cpu().numpy()
+    w = torch.softmax(torch.cat(w), 0).cpu().numpy()
+    order = np.argsort(lp)
+    cdf = np.concatenate([[0.0], np.cumsum(w[order])])
+    lo = cdf[np.searchsorted(lp[order], lp_cell, side="left")]
+    hi = cdf[np.searchsorted(lp[order], lp_cell, side="right")]
+
+    return lo + rng.random(len(lp_cell)) * (hi - lo)
 
 
 def coverage_certificate(est, X, n_draws, margin, alpha, n_bins, min_pts):
@@ -114,20 +117,14 @@ def coverage_certificate(est, X, n_draws, margin, alpha, n_bins, min_pts):
     held_out = "new cells"
 
     if X is None:
-        held_out = "tail refitted on half the cells"
-        flow, xc = _split_tail(est, rng)
-    else:
-        flow, xc = est.flow_, est._to_coords(X)
+        # a density refitted on half the cells, certified on the other half
+        held_out = "density refitted on half the cells"
+        perm = rng.permutation(len(est._X))
+        fold_a, fold_b = perm[: len(perm) // 2], perm[len(perm) // 2 :]
+        X, est = est._X[fold_b], _refitted(est, est._X[fold_a])
 
-    xc = est._noised(np.asarray(xc, np.float32))
-
-    with torch.no_grad():
-        y = flow.forward_main(torch.as_tensor(xc, device=_dev(est)))[:, : flow.k]
-        lp_cell = flow.cond.y_log_prob(y).cpu().numpy()
-
-    Y = y.cpu().numpy()
-    u = flow.fibre_ranks(xc, n_draws=n_draws, seed=est._seed)
-    v = _map_ranks(est, flow.cond, lp_cell, rng)
+    Y, lp_cell, u = _fibre_ranks(est, X, n_draws)
+    v = _map_ranks(est, lp_cell, rng)
 
     def ranked(r):
         inside = int((r >= 0.1).sum())
@@ -209,15 +206,6 @@ def energy_ranks(own, draws, rng, scores=False):
 
 
 @torch.no_grad()
-def _draws(flow, y, n_draws, gen, raw):
-    n = len(y)
-    yb = y.repeat(n_draws, 1)
-    z = flow.inverse(torch.cat([yb, _sample_r(flow.cond, yb, gen)], 1))
-
-    return raw(z).view(n_draws, n, -1).transpose(0, 1)
-
-
-@torch.no_grad()
 def nearest_distance(Q, ref, chunk=None):
     chunk = chunk or max(64, (1 << 25) // max(len(ref), 1))
 
@@ -233,42 +221,26 @@ def nearest_distance(Q, ref, chunk=None):
 def energy_certificate(
     est, X, n_draws=199, margin=0.1, alpha=0.05, precision_margin=0.02
 ):
-    flow, dev, k = est.flow_, _dev(est), est.flow_.k
-    raw = _raw_map(est, dev)
+    flow, dev = est.flow_, est._device
     gen = torch.Generator(device=dev)
     gen.manual_seed(est._seed + 53)
     rng = np.random.default_rng(est._seed + 59)
-    clean = np.ascontiguousarray(est._to_coords(X), np.float32)
-
-    # held-out cells carry one draw of the density's input noise and are ranked among
-    # draws at their own noised position
-    xc = np.ascontiguousarray(est._noised(clean), np.float32)
+    ref = torch.as_tensor(est._X, device=dev)
     chunk = max(8, (1 << 22) // (n_draws * max(flow.d, 64)))
-    u, pos = [], []
+    u, pos, d_draw = [], [], []
 
-    for i in range(0, len(xc), chunk):
-        x = torch.as_tensor(xc[i : i + chunk], device=dev)
-        y = flow.forward_main(x)[:, :k]
-        u.append(energy_ranks(raw(x), _draws(flow, y, n_draws, gen, raw), rng))
+    for i in range(0, len(X), chunk):
+        x = torch.as_tensor(X[i : i + chunk], device=dev)
+        y = flow.log_prob_parts(flow.axes.coords(x))[0]
+        D = flow.axes.raw(_draws(flow, y, n_draws, gen)[0]).float()
+        u.append(energy_ranks(x, D.view(n_draws, len(x), -1).transpose(0, 1), rng))
         pos.append(y.cpu().numpy())
+        d_draw.append(nearest_distance(D, ref).cpu().numpy())
 
-    u, pos = np.concatenate(u), np.concatenate(pos)
+    u, pos, d_draw = (np.concatenate(v) for v in (u, pos, d_draw))
 
-    # rank tests barely see a minority of wild draws, hence the precision test; it
-    # uses noised cells, as clean ones sit nearer the data than the law of the draws
-    ref = torch.as_tensor(np.asarray(est._X, np.float32), device=dev)
-    xt, ct = (torch.as_tensor(a, device=dev) for a in (xc, clean))
-    # the noise in input units, exactly 0 without it
-    shift = raw(xt) - raw(ct)
-    d_cell = nearest_distance(torch.as_tensor(X, device=dev) + shift, ref).cpu().numpy()
-    d_draw = []
-
-    for i in range(0, len(xc), 64):
-        y = flow.forward_main(torch.as_tensor(xc[i : i + 64], device=dev))[:, :k]
-        D = _draws(flow, y, n_draws, gen, raw)
-        d_draw.append(nearest_distance(D.reshape(-1, D.shape[-1]), ref).cpu().numpy())
-
-    d_draw = np.concatenate(d_draw)
+    # rank tests barely see a minority of wild draws, hence the precision test
+    d_cell = nearest_distance(torch.as_tensor(X, device=dev), ref).cpu().numpy()
     q99 = float(np.quantile(d_cell, 0.99))
     wild = float((d_draw > q99).mean())
     limit = 0.01 + precision_margin
@@ -314,32 +286,34 @@ def _jvp(fn, z, e):
 
 
 @torch.no_grad()
-def faithful_scale(est, Z, sd, h, n_steps, threshold, seed, chunk=None):
-    # rho(h) = ||F^-1(F(z) + J e) - (z + e)|| / ||e|| for steps e ~ N(0, h^2 S),
-    # median over n_steps; J e by forward-mode AD, so no d x d Jacobian
-    flow, dev, k = est.flow_, _dev(est), est.flow_.k
+def faithful_scale(est, X, h, n_steps, threshold, chunk=512):
+    # rho(h) = ||F^-1(F(x) + J e) - (x + e)|| / ||e|| in input units, for steps e drawn h
+    # times as wide as the residual's law at the cell, median over n_steps; J e by
+    # forward-mode AD, so no d x d Jacobian
+    flow, dev, k = est.flow_, est._device, est.flow_.k
     hs = np.asarray(h, np.float64)
     gen = torch.Generator(device=dev)
-    gen.manual_seed(seed)
-    chunk = chunk or max(256, (1 << 21) // flow.d)
-    rho = np.empty((len(Z), len(hs)))
-    pos = np.empty((len(Z), k), np.float32)
+    gen.manual_seed(est._seed + 61)
+    rho, pos = np.empty((len(X), len(hs))), np.empty((len(X), k))
 
-    for i in range(0, len(Z), chunk):
-        z = torch.as_tensor(np.asarray(Z[i : i + chunk], np.float32), device=dev)
-        T = flow.forward_main(z)
-        pos[i : i + chunk] = T[:, :k].cpu().numpy()
+    def size(v):
+        return flow.axes.units(v[:, : len(flow.axes.sd)]).norm(dim=1)
 
-        for j, hj in enumerate(hs):
-            r = []
+    for i in range(0, len(X), chunk):
+        x = flow.axes.coords(torch.as_tensor(X[i : i + chunk], device=dev))
+        z = flow(x)
+        y = z[:, :k]
+        pos[i : i + chunk] = y.cpu().numpy()
+        r = np.empty((n_steps, len(x), len(hs)))
 
-            for _ in range(n_steps):
-                e = float(hj) * sd * torch.randn(z.shape, device=dev, generator=gen)
-                t = _jvp(flow.forward_main, z, e)
-                x = flow.inverse_main(T + t)
-                r.append(((x - z - e).norm(dim=1) / e.norm(dim=1)).cpu().numpy())
+        for t in range(n_steps):
+            for j, hj in enumerate(hs):
+                e = torch.nn.functional.pad(flow.sample_residual(y, gen), (0, k))
+                e = hj * e
+                back = flow.inverse(z + _jvp(flow, x, e))
+                r[t, :, j] = (size(back - x - e) / size(e)).cpu().numpy()
 
-            rho[i : i + chunk, j] = np.median(np.stack(r), 0)
+        rho[i : i + chunk] = np.median(r, 0)
 
     ok = rho <= threshold
     hstar = np.where(ok, hs[None], 0.0).max(1)
@@ -354,5 +328,5 @@ def faithful_scale(est, Z, sd, h, n_steps, threshold, seed, chunk=None):
         positions=pos,
         threshold=threshold,
         n_steps=n_steps,
-        n_cells=len(Z),
+        n_cells=len(X),
     )

@@ -28,19 +28,13 @@ def blobs(n, seed):
 
 
 def short_fit(X):
-    m = FloDR(
+    return FloDR(
         device="cpu",
         random_state=0,
         max_iter=40,
         verbose=False,
-        advanced=dict(threads=4),
+        advanced=dict(threads=4, hid=64),
     ).fit(X)
-
-    # one short scale-mixture candidate instead of the full CV grid, which takes a minute
-    m.flow_._density_args = None
-    m.flow_.fit_cond_tail_cv(m._coords, seed=m._seed, grid=((0, 32, 300, 0, 0, 20),))
-
-    return m
 
 
 @pytest.fixture(scope="module")
@@ -126,9 +120,9 @@ def test_region_merge_and_thresholds(est):
 
 
 def test_coverage_on_exchangeable_cells(est):
-    # test cells scored like the calibration cells, with one draw of the density's input noise
+    # test cells scored like the calibration cells
     pool = blobs(1000, 7)
-    l_pool, y_pool = fibre_score(est, pool, noised=True)
+    l_pool, y_pool = fibre_score(est, pool)
     rng = np.random.default_rng(0)
     covs = []
 
@@ -170,10 +164,10 @@ def test_bands_are_kept_draw_quantiles(est):
 
 
 def test_padded_draws_are_scored_as_input_rows():
-    # 10 features are padded to 30 with noise columns that new rows see as zeros
+    # 10 features get two empty columns, in which a draw carries its position
     X = blobs(300, 11)[:, :10]
     m = short_fit(X)
-    assert m._n_pad == 20
+    assert m.flow_.axes.n_pad == 2
 
     Xd, l_d, Yd = sample_fibre(m, m.embedding_[:20], n_draws=32, seed=0)
     assert Xd.shape == (32, 20, 10)

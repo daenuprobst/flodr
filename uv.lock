@@ -917,10 +917,8 @@ dependencies = [
     { name = "scikit-learn" },
     { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "scipy", version = "1.18.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
-    { name = "threadpoolctl" },
     { name = "torch" },
     { name = "tqdm" },
-    { name = "typing-extensions" },
 ]
 
 [package.optional-dependencies]
@@ -984,11 +982,9 @@ requires-dist = [
     { name = "scanpy", marker = "extra == 'paper'", specifier = ">=1.10" },
     { name = "scikit-learn", specifier = ">=1.6" },
     { name = "scipy", specifier = ">=1.11" },
-    { name = "threadpoolctl", specifier = ">=3.1" },
     { name = "torch", specifier = ">=2.1" },
     { name = "tqdm", specifier = ">=4.66" },
     { name = "trimap", marker = "extra == 'paper'", specifier = ">=1.1" },
-    { name = "typing-extensions", specifier = ">=4.15" },
     { name = "umap-learn", marker = "extra == 'paper'", specifier = ">=0.5" },
     { name = "umato", marker = "extra == 'paper'", specifier = ">=1.0" },
 ]

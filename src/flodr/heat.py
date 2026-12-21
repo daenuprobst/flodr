@@ -1,4 +1,5 @@
 import numpy as np
+import torch
 
 # HeatGeo (Huguet et al., arXiv:2305.19043) at its class defaults; only the first few
 # coordinates are used, to pick the directions the layout starts from
@@ -84,8 +85,6 @@ def _heat_cpu(dist, idx, lm, cols=64):
 
 
 def _heat_gpu(dist, idx, lm, device, cols=64):
-    import torch
-
     dev = torch.device(device)
     n, k = idx.shape
     c = _coefficients()
@@ -162,4 +161,82 @@ def heat_rotation(Z_head, targets):
     coef, *_ = np.linalg.lstsq(Z_head, T - T.mean(0), rcond=None)
     R, _ = np.linalg.qr(np.c_[coef, np.eye(Z_head.shape[1])])
 
-    return R[:, : Z_head.shape[1]].astype(np.float32)
+    return R[:, : Z_head.shape[1]]
+
+
+# the linear map of the whitened head to k dimensions that best keeps the input's distance
+# order, fitted on the ordinal hinge over pairs of pairs of farthest-point landmarks, so rare
+# regions weigh as much as dense ones, from the PCA plane and n_try - 1 random ones. The plane
+# with the lowest hinge on a fixed sample is completed orthonormally, so the inverse stays
+# exact; a whitened input has no leading plane, so a PCA start alone is arbitrary
+def hinge_rotation(
+    Z_head,
+    X,
+    k=2,
+    seed=0,
+    n_try=8,
+    landmarks=2000,
+    steps=400,
+    m=100_000,
+    margin=0.1,
+):
+    (n, h), dev = Z_head.shape, X.device
+    g = torch.Generator(device=dev)
+    g.manual_seed(seed + 77)
+    rng = np.random.default_rng(seed + 77)
+    nl = max(2, min(landmarks, n // 5))
+    cur = int(torch.randint(0, n, (1,), device=dev, generator=g))
+    sel, dmin = [cur], torch.full((n,), float("inf"), device=dev)
+
+    for _ in range(nl - 1):
+        dmin = torch.minimum(dmin, ((X - X[cur]) ** 2).sum(1))
+        cur = int(dmin.argmax())
+        sel.append(cur)
+
+    # every pair is among the landmarks, so their input log distances are computed once
+    pool = torch.tensor(sel, device=dev)
+    Lx = torch.cdist(X[pool], X[pool]).clamp_min(1e-6).log()
+    Zp = Z_head[pool].float()
+
+    def draw(size):
+        return [
+            torch.randint(0, nl, (size,), device=dev, generator=g) for _ in range(4)
+        ]
+
+    # differences before the projection, so the gradient is a matrix product and repeats bit
+    # for bit; the backward of a gather onto the few landmark rows sums in a varying order
+    def log_d(W, i, j):
+        return 0.5 * torch.log((((Zp[i] - Zp[j]) @ W) ** 2).sum(1).clamp_min(1e-12))
+
+    def hinge(W, a, b, c, d):
+        sign = torch.sign(Lx[c, d] - Lx[a, b])
+
+        return torch.relu(sign * (log_d(W, a, b) - log_d(W, c, d)) + margin).mean()
+
+    ev = draw(2 * m)
+    losses, planes = [], []
+
+    for t in range(n_try):
+        W0 = (
+            np.eye(h)[:, :k] if t == 0 else np.linalg.qr(rng.standard_normal((h, k)))[0]
+        )
+        W = torch.tensor(W0, dtype=torch.float32, device=dev, requires_grad=True)
+        opt = torch.optim.Adam([W], lr=0.01)
+
+        for _ in range(steps):
+            loss = hinge(W, *draw(m))
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+
+        Q = np.linalg.qr(W.detach().cpu().numpy().astype(np.float64))[0]
+
+        with torch.no_grad():
+            Qt = torch.as_tensor(Q, dtype=torch.float32, device=dev)
+            losses.append(float(hinge(Qt, *ev)))
+
+        planes.append(Q)
+
+    R, _ = np.linalg.qr(np.c_[planes[int(np.argmin(losses))], np.eye(h)])
+
+    return R[:, :h]

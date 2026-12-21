@@ -2,7 +2,10 @@
 # density methods, the certificates, the scikit-learn contract and pickling. The paper's figures
 # and tables come from scripts/, which the suite does not run.
 
+import os
 import pickle
+import subprocess
+import sys
 
 import numpy as np
 import pandas as pd
@@ -14,9 +17,11 @@ from sklearn.model_selection import GridSearchCV
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
-from flodr import FloDR, raw_recipe
+import flodr.train as ft
+from flodr import FloDR, fuzzy_knn_graph, raw_recipe, train_flodr
 
 N, ITERS = 500, 40
+GPU = pytest.mark.skipif(not torch.cuda.is_available(), reason="no GPU")
 
 
 def blobs(n, d, k=4, seed=0):
@@ -26,55 +31,65 @@ def blobs(n, d, k=4, seed=0):
     return (c[lab] + rng.normal(size=(n, d))).astype(np.float32), lab
 
 
-def short(**kw):
-    return FloDR(device="cpu", random_state=0, max_iter=ITERS, verbose=False, **kw)
+def short(advanced=None, **kw):
+    # a small network, as 512 units take most of the time of a short fit
+    kw = dict(device="cpu", random_state=0, max_iter=ITERS, verbose=False) | kw
+    return FloDR(advanced=dict(hid=64, **(advanced or {})), **kw)
 
 
-# 40 features are used as given, 10 are padded to 30 with per-cell noise columns
+def run_python(code, *args):
+    # in a fresh process that sees no GPU
+    env = dict(
+        os.environ, CUDA_VISIBLE_DEVICES="", PYTHONPATH=os.pathsep.join(sys.path)
+    )
+    subprocess.run([sys.executable, "-c", code, *args], env=env, check=True)
+
+
+# 40 features are used as given, 10 are padded with two empty columns
 @pytest.fixture(scope="module", params=[40, 10], ids=["wide", "padded"])
 def fitted(request):
     X, lab = blobs(N, request.param)
     return short().fit(X), X, lab
 
 
-def test_recipe_defaults():
-    cfg = raw_recipe()
-    assert (
-        cfg.iters == 6400
-        and cfg.lr == pytest.approx(0.0025)
-        and cfg.pad == 30
-        and cfg.fine_eps == 0.25
-    )
-    assert (
-        cfg.compile_edges
-        and cfg.half_edges == "fp16"
-        and cfg.edge_batch == -1
-        and cfg.neg == 48
-    )
+def config(n=500, **kw):
+    m = FloDR(device="cpu", **kw)
+    m._seed, m._device = 0, "cpu"
+    return m._config(n)
 
 
-def test_budget_rescales_step_size():
-    # lr * iters is held at 16, capped at 0.02 below 800 steps; an explicit lr wins
-    assert raw_recipe(iters=3200).lr == pytest.approx(0.005)
-    c = raw_recipe(iters=100)
-    assert c.lr == pytest.approx(0.02) and c.fine_lr == pytest.approx(0.008)
-    assert raw_recipe(iters=800, lr=0.01).lr == 0.01
+def budget(cfg):
+    return cfg.draw_iters, cfg.inverse_iters
+
+
+def test_step_budget():
+    # both phases shrink alike, and up to twice the step size makes up for it
+    full, half, few = config(), config(max_iter=250), config(max_iter=10)
+    assert budget(full) == (500, 1000) and budget(half) == (250, 500)
+    assert half.draw_lr == pytest.approx(2 * full.draw_lr)
+    assert budget(few) == (10, 20) and few.draw_lr == half.draw_lr
+    # with four times the points the network sees at once, twice the steps to draw
+    n = 4 * ft.N_REF
+    many = config(n)
+    assert budget(many) == (1000, 1000) and many.draw_lr == full.draw_lr
+    assert config(ft.N_REF) == full
+    assert budget(config(n, max_iter=300)) == (300, 300)
+    # advanced takes iters and single fields, and max_iter wins
+    assert config(advanced={"iters": 250}) == half == raw_recipe(iters=250)
+    assert config(advanced={"inverse_iters": 70}).inverse_iters == 70
+    assert budget(config(max_iter=10, advanced={"iters": 250})) == (10, 20)
 
 
 def test_fast_option():
-    # a quarter of the steps on two couplings, at the step size the step budget gives; max_iter and
-    # advanced still win, and the flow stays a bijection with a density
+    # about a third of the steps, which are larger; max_iter and advanced still win, and the flow
+    # stays a bijection with a density
     X, _ = blobs(300, 12)
-    m = FloDR(fast=True, device="cpu", verbose=False)
-    m._seed, m._device = 0, "cpu"
-    cfg = m._config(X, None)
-    assert cfg.iters == 1600 and cfg.n_layers == 2 and cfg.lr == pytest.approx(0.01)
-    assert m._config(X, 800).iters == 800
-    m.set_params(advanced={"n_layers": 4, "iters": 100})
-    cfg = m._config(X, None)
-    assert cfg.n_layers == 4 and cfg.iters == 100
+    cfg = config(300, fast=True)
+    assert budget(cfg) == (150, 300) and cfg.draw_lr == 2 * config().draw_lr
+    assert budget(config(4 * ft.N_REF, fast=True)) == (300, 300)
+    assert budget(config(fast=True, advanced={"inverse_iters": 100}))[1] == 30
     m = short(fast=True).fit(X)
-    assert len(m.flow_.layers) == 2 and m.n_iter_ == ITERS and m.roundtrip_ < 1e-3
+    assert m.n_iter_ == ITERS and m.roundtrip_ < 1e-3
     np.testing.assert_allclose(
         m.inverse_latent(m.transform_latent(X[:30])), X[:30], atol=1e-3
     )
@@ -87,17 +102,28 @@ def test_fit(fitted):
     assert m.embedding_.shape == (N, 2) and np.isfinite(m.embedding_).all()
     assert m.roundtrip_ < 1e-3
     assert m.n_iter_ == ITERS and m.n_features_in_ == X.shape[1]
+    assert m.knn_idx_.shape == m.knn_dist_.shape == (N, 15)
 
 
 def test_transform(fitted):
     m, X, _ = fitted
     Y = m.transform(X[:100])
     assert Y.shape == (100, 2) and np.isfinite(Y).all()
-    if X.shape[1] >= 30:
-        # unpadded inputs reproduce the layout; padded ones get zeros where training cells had noise
-        np.testing.assert_allclose(Y, m.embedding_[:100], atol=1e-3)
-    Yo = m.transform_opt(X[:30], steps=10)
-    assert Yo.shape == (30, 2) and np.isfinite(Yo).all()
+    np.testing.assert_allclose(Y, m.embedding_[:100], atol=1e-3)
+    np.testing.assert_allclose(m.transform_latent(X[:100])[:, :2], Y, atol=1e-3)
+
+
+def test_transform_opt_moves_towards_the_neighbours(fitted):
+    m, X, _ = fitted
+    X, _ = blobs(N + 50, X.shape[1])
+    X, Y = X[N:], m.transform(X[N:])
+    Yo = m.transform_opt(X)
+    near = np.linalg.norm(m._X[None] - X[:, None], axis=2).argsort(1)[:, :15]
+
+    def miss(P):
+        return np.median(np.linalg.norm(m.embedding_[near] - P[:, None], axis=2))
+
+    assert Yo.shape == (50, 2) and miss(Yo) < miss(Y)
 
 
 def test_latent_round_trip_is_exact(fitted):
@@ -111,18 +137,34 @@ def test_latent_round_trip_is_exact(fitted):
 
 def test_decode(fitted):
     m, X, _ = fitted
-    # one neighbour of a layout position is the fitted point itself, which lies on its
-    # own fibre, so the layout decodes back to the training rows
-    Xd = m.decode(m.embedding_[:30], n_neighbors=1)
-    np.testing.assert_allclose(Xd, X[:30], atol=1e-3)
     Xd = m.decode(m.embedding_[:30])
     assert Xd.shape == (30, X.shape[1]) and np.isfinite(Xd).all()
-    # the map places what it decoded at the position, and nearer the row than the zero
-    # residual does
-    if X.shape[1] >= 30:
+    # the map places what it decoded at the position, and nearer the rows than the zero
+    # residual does; for 10 features after so short a fit both are about as near
+    wide = X.shape[1] >= 30
+
+    if wide:
         np.testing.assert_allclose(m.transform(Xd), m.embedding_[:30], atol=1e-2)
-    zero = np.abs(m.inverse_transform(m.embedding_[:30]) - X[:30]).mean()
-    assert np.abs(Xd - X[:30]).mean() < zero
+
+    zero = np.abs(m.inverse_transform(m.embedding_) - X).mean()
+    assert np.abs(m.decode(m.embedding_) - X).mean() < (1 if wide else 1.1) * zero
+    # it reads no fitted points
+    np.testing.assert_array_equal(Xd, m.decode(m.embedding_[:30], n_neighbors=1))
+
+
+def test_decode_of_unseen_points():
+    # from the position alone, nearer than half way from the mean of the data to the centre of
+    # the point's own blob
+    X, lab = blobs(500, 12)
+    m = short(max_iter=200).fit(X[:400])
+    X, X_new, own = X[:400], X[400:], lab[400:]
+    centre = np.stack([X[lab[:400] == c].mean(0) for c in range(4)])[own]
+
+    def miss(guess):
+        return np.linalg.norm(guess - X_new, axis=1).mean()
+
+    limit = (miss(X.mean(0)) + miss(centre)) / 2
+    assert miss(m.decode(m.transform(X_new))) < limit
 
 
 def test_density(fitted):
@@ -132,84 +174,45 @@ def test_density(fitted):
     assert m.score(X[:50]) == pytest.approx(s.mean(), abs=1e-3)
 
 
-# the certificates bin the layout and need a dozen cells in several bins, hence the larger fit
-@pytest.fixture(scope="module", params=[40, 10], ids=["wide", "padded"])
-def binned(request):
-    X, lab = blobs(2000, request.param)
-    return short().fit(X), lab
+def test_density_integrates_to_one():
+    X = np.random.default_rng(0).normal(size=(400, 2)).astype(np.float32)
+    m = short(max_iter=100).fit(X)
+    g = np.linspace(-12, 12, 121, dtype=np.float32)
+    G = np.stack(np.meshgrid(g, g), -1).reshape(-1, 2)
+    p = np.exp(m.score_samples(G)) / float(m.flow_.axes.sd.prod())
+    assert p.sum() * (g[1] - g[0]) ** 2 == pytest.approx(1, abs=0.1)
 
 
-# the density is fitted under input noise by default, and its certificate scores noised held-out cells
-def test_density_noise(binned):
-    m, _ = binned
-    assert m.density_sigma_ > 0 and m.flow_._density_noise.shape[0] == m.flow_.d
-    # the density is fitted on first use
-    m.score_samples(blobs(20, m.n_features_in_)[0])
-    assert m.flow_.cond_choice_["noise"] is True
-    assert m.coverage_certificate(n_draws=19)["certifies"] in {
-        "certified",
-        "refused",
-        "undecided",
-    }
-    X, _ = blobs(N, 40)
-    clean = short(advanced={"density_noise": 0.0}).fit(X)
-    assert clean.density_sigma_ == 0.0 and clean.flow_._density_noise is None
-    assert np.isfinite(clean.score_samples(X[:20])).all()
-
-
-# the noise is isotropic in the input but never more than half an axis's own spread, so axes in
-# which the training cells do not vary get almost none
-def test_density_noise_cap():
-    from flodr.estimator import _axis_sd
-
-    X, _ = blobs(N, 40)
-    X[:, 30:] = 1e-4 * np.random.default_rng(1).normal(size=(N, 10))
-    # the variance whitening's own formula; heat pushes the noise through its rotation (test_heat.py)
-    m = short(axes="variance").fit(X)
-    wh = m._raw_of.__self__
-    uncapped = m.density_sigma_ / np.concatenate([wh.head_sd, wh.tail_sd])
-    sd_axis = np.asarray(m._coords, np.float64).std(0)
-    np.testing.assert_allclose(_axis_sd(m._coords), sd_axis, rtol=1e-6)
-    sd = m.flow_._density_noise.cpu().numpy().astype(np.float64)
-    np.testing.assert_allclose(sd, np.minimum(uncapped, 0.5 * sd_axis), rtol=1e-5)
-    # the ten near-constant input columns are the lowest-variance axes, where the cap binds hardest
-    ratio = np.sort(sd / uncapped)
-    assert (ratio[:10] < 1e-2).all()
+# the share of cells less likely than every draw, beside the verdict, which it does not change
+def test_coverage_tail(fitted):
+    m, X, _ = fitted
+    cert = m.coverage_certificate(X[:200], n_draws=19)
+    for part, n_draws in (("fibre", 19), ("map", 20000)):
+        t = cert["tail"][part]
+        assert t["nominal"] == 1 / (n_draws + 1) and t["n"] == 200
+        assert 0 <= t["share"] <= t["upper"] <= 1
+    assert cert["tail"]["fibre"]["share"] == (cert["fibre"]["ranks"] < 1 / 20).mean()
 
 
 def test_nonfinite_fit_warns(monkeypatch):
-    import flodr.estimator as fe
+    real = FloDR.transform_latent
 
-    real = fe.train_flodr
+    def diverged(self, X):
+        Z = real(self, X)
+        Z[3] = np.nan
 
-    def diverged(*a, **kw):
-        Y, roundtrip, recon, flow = real(*a, **kw)
-        Y = np.array(Y)
-        Y[3] = np.nan
+        return Z
 
-        return Y, roundtrip, recon, flow
-
-    monkeypatch.setattr(fe, "train_flodr", diverged)
+    monkeypatch.setattr(FloDR, "transform_latent", diverged)
     X, _ = blobs(200, 12)
     with pytest.warns(RuntimeWarning, match="non-finite coordinates for 1 of 200"):
         short(advanced={"pad": 0}).fit(X)
 
 
-# a NaN gradient born in coupling 0 once the Fourier branch is on reaches only the Muon set; the
-# shared clip used to write it into the Fourier set, whose step went ahead, and every row was NaN
-@pytest.mark.parametrize(
-    "device",
-    [
-        "cpu",
-        pytest.param(
-            "cuda",
-            marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="no GPU"),
-        ),
-    ],
-)
+# a NaN gradient skips the step for all weights, and the fit says so
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=GPU)])
+@pytest.mark.filterwarnings("ignore:.*continues without:RuntimeWarning")
 def test_nonfinite_gradient_skips_the_step(monkeypatch, device):
-    import flodr.train as ft
-
     calls = []
 
     class Poisoned(ft.Flow):
@@ -218,21 +221,27 @@ def test_nonfinite_gradient_skips_the_step(monkeypatch, device):
 
             def hook(g):
                 calls.append(1)
-                poison = len(calls) == 3 * ITERS // 4
+                poison = len(calls) % 100 == 3 * ITERS // 4
 
                 return torch.full_like(g, float("nan")) if poison else g
 
-            self.layers[0].net[0].weight.register_hook(hook)
+            self.enc_in.weight.register_hook(hook)
 
+    def broken(*a, **kw):
+        raise RuntimeError("capture unsupported")
+
+    # a captured step runs no hooks
+    monkeypatch.setattr(torch.cuda, "graph", broken)
     monkeypatch.setattr(ft, "Flow", Poisoned)
     X, _ = blobs(200, 12)
-    m = FloDR(
-        device=device,
-        random_state=0,
-        max_iter=ITERS,
-        verbose=False,
-        advanced={"edge_batch": 256, "compile_edges": False, "threads": 2},
-    ).fit(X)
+    with pytest.warns(RuntimeWarning, match="had no finite gradient"):
+        m = FloDR(
+            device=device,
+            random_state=0,
+            max_iter=ITERS,
+            verbose=False,
+            advanced={"hid": 64, "compile_edges": False, "threads": 2},
+        ).fit(X)
     assert len(calls) == ITERS
     assert np.isfinite(m.embedding_).all()
 
@@ -254,7 +263,7 @@ def test_params():
     assert m.set_params(w=1.0).w == 1.0
     with pytest.raises(ValueError):
         m.set_params(pad=0)
-    c = clone(short(advanced={"pad": 0}))
+    c = clone(FloDR(advanced={"pad": 0}))
     assert c.get_params()["advanced"] == {"pad": 0}
     assert repr(short()).startswith("FloDR(")
 
@@ -281,9 +290,15 @@ def test_input_checks():
     X, _ = blobs(200, 12)
     with pytest.raises(NotFittedError):
         FloDR().transform(X)
+    with pytest.raises(ValueError, match="nothing to map"):
+        short().fit(np.ones((20, 5)))
+    with pytest.raises(ValueError, match="smaller than the number of columns"):
+        short(n_components=12, advanced={"pad": 0}).fit(X)
     m = short(advanced={"pad": 0}).fit(X)
     with pytest.raises(ValueError):
         m.transform(X[:, :11])
+    with pytest.raises(ValueError, match="columns but the layout has"):
+        m.decode(X)
     Xn = X[:5].copy()
     Xn[0, 3] = np.nan
     with pytest.raises(ValueError):
@@ -303,51 +318,38 @@ def test_negative_strides():
     assert np.isfinite(m.score_samples(X[:20, ::-1])).all()
 
 
-# each fit on new shapes adds compiled entries; the fifth used to exceed dynamo's recompile limit
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="no GPU")
-def test_many_fits_one_process():
-    for d in range(12, 30, 3):
-        FloDR(random_state=0, max_iter=ITERS, verbose=False).fit(blobs(200, d)[0])
-
-
-# the density term lifts the correlation of input and map neighbour radii, in the full-batch
-# step and in the edge-batched one, which keeps every edge's last length. The contrastive local
-# term alone keeps most of the radii (0.81 to 0.88 here); over two torch builds and thread counts
-# the lift is 0.09 to 0.12 on the full step and 0.02 to 0.07 on the edge batches
-@pytest.mark.parametrize("edge_batch", [0, 512], ids=["full", "batched"])
-def test_density_term(edge_batch):
-    from sklearn.neighbors import NearestNeighbors
-
+def few_rows():
     rng = np.random.default_rng(0)
-    lab = rng.integers(0, 4, 400)
-    spread = np.array([0.3, 1.0, 2.0, 4.0])[lab, None]
-    X = rng.normal(size=(4, 20))[lab] * 8 + rng.normal(size=(400, 20)) * spread
-    X = X.astype(np.float32)
-
-    def radius_corr(w_dens):
-        adv = {"w_dens": w_dens, "edge_batch": edge_batch}
-        Y = short(advanced=adv).fit_transform(X)
-        r = [
-            np.log(
-                NearestNeighbors(n_neighbors=16).fit(Z).kneighbors(Z)[0][:, 1:].mean(1)
-            )
-            for Z in (X, Y)
-        ]
-        return np.corrcoef(*r)[0, 1]
-
-    assert radius_corr(2.0) > radius_corr(0.0) + 0.01
+    yield from (rng.normal(size=s) for s in ((2, 4), (12, 5), (60, 1), (40, 300)))
+    # copies of a dozen rows, binary columns, a constant one
+    yield np.repeat(rng.normal(size=(12, 6)), 30, 0)
+    yield (rng.random((300, 5)) < 0.5).astype(float)
+    yield np.c_[rng.normal(size=(60, 40)), np.ones(60)]
 
 
-# dist_chunk only splits the gathers of the input distances, so the fit stays the same
-@pytest.mark.parametrize("edge_batch", [0, 512], ids=["full", "batched"])
-def test_dist_chunk_keeps_the_fit(edge_batch):
-    X, _ = blobs(400, 20)
+@pytest.mark.filterwarnings("error::RuntimeWarning")
+@pytest.mark.parametrize("X", few_rows(), ids=lambda X: f"{X.shape[0]}x{X.shape[1]}")
+def test_odd_inputs(X):
+    m = short().fit(X)
+    assert np.isfinite(m.embedding_).all() and np.isfinite(m.score_samples(X)).all()
+    np.testing.assert_allclose(m.inverse_latent(m.transform_latent(X)), X, atol=1e-5)
 
-    def fit(chunk):
-        adv = {"edge_batch": edge_batch, "dist_chunk": chunk}
-        return short(advanced=adv).fit_transform(X)
 
-    np.testing.assert_array_equal(fit(97), fit(0))
+# each fit on new shapes adds compiled entries, and small, large and very large data each take
+# their own blocks
+@GPU
+def test_many_fits_one_process():
+    for k in (2, 3, 4):
+        for n in (200, 10_500, 16_000):
+            X, _ = blobs(n, 12 + k)
+            FloDR(k, random_state=0, max_iter=ITERS, verbose=False).fit(X)
+
+
+# dist_chunk and edge_batch split the training step of 0.3.0; code that sets them still runs
+def test_options_without_effect():
+    X, _ = blobs(200, 20)
+    Y = short(advanced={"edge_batch": 512, "dist_chunk": 97}).fit_transform(X)
+    np.testing.assert_array_equal(Y, short().fit_transform(X))
 
 
 def test_three_components():
@@ -390,11 +392,7 @@ def test_sklearn_tools():
 )
 def test_random_state_forms(rs):
     X, _ = blobs(150, 12)
-    assert np.isfinite(
-        FloDR(device="cpu", max_iter=10, verbose=False, random_state=rs)
-        .fit(X)
-        .embedding_
-    ).all()
+    assert np.isfinite(short(max_iter=10, random_state=rs).fit(X).embedding_).all()
 
 
 def test_seeded_fits_repeat():
@@ -402,12 +400,24 @@ def test_seeded_fits_repeat():
     np.testing.assert_array_equal(short().fit(X).embedding_, short().fit(X).embedding_)
 
 
+def test_train_flodr_is_the_same_fit():
+    # training on the graph that the estimator builds itself
+    X, _ = blobs(200, 12)
+    _, ei, ej, w = fuzzy_knn_graph(X, 15, device="cpu")
+    adv = dict(hid=64, draw_iters=20, inverse_iters=20)
+    Y, roundtrip, recon, flow = train_flodr(
+        X, ei, ej, raw_recipe(device="cpu", **adv), return_model=True, w=w
+    )
+    m = FloDR(device="cpu", verbose=False, advanced=adv).fit(X)
+    np.testing.assert_allclose(Y, m.embedding_, atol=1e-6)
+    assert roundtrip < 1e-4 and 0 < recon[2] < 1.5
+    y = flow(flow.axes.coords(torch.as_tensor(X)))[:, :2]
+    np.testing.assert_allclose(y.detach(), Y, atol=1e-5)
+
+
 def test_pickle(fitted):
     m, X, _ = fitted
     back = pickle.loads(pickle.dumps(m))
-    # the flow comes back bit for bit, but the whitening's float32 products round by the
-    # memory alignment of its arrays (OpenBLAS), which unpickling moves, so the map agrees
-    # to float precision (largest difference 2e-6 on Python 3.11)
     np.testing.assert_allclose(back.transform(X[:20]), m.transform(X[:20]), atol=1e-5)
     np.testing.assert_allclose(
         back.score_samples(X[:20]), m.score_samples(X[:20]), rtol=1e-5
@@ -415,55 +425,46 @@ def test_pickle(fitted):
     np.testing.assert_array_equal(back.embedding_, m.embedding_)
 
 
-def test_wrapped_raw_coords_fit(monkeypatch):
-    # the paper's rotation control and deterministic padding wrap raw_coords in lambdas; fit used to
-    # read the Whitening off the bound method and failed. The pushed noise must match the rotated
-    # Whitening's own sd, rotated, to float rounding (the map is linear)
-    import flodr.estimator as est_mod
+# a model fitted on a GPU, unpickled where there is none
+OPEN = """
+import pickle, sys
+import numpy as np
+import torch
+from flodr.conformal import conformal_bands
 
-    X, _ = blobs(N, 40)
-    orig = est_mod.raw_coords
-    store = {}
+m, X, out = pickle.load(open(sys.argv[1], "rb"))
+Y = m.embedding_
+assert not torch.cuda.is_available() and m._device == "cpu"
+back = m.inverse_latent(m.transform_latent(X))
 
-    def rotated(Xin, n_components=50, seed=0):
-        Z, to_raw, to_coords = orig(Xin, n_components, seed)
-        Q = np.linalg.qr(np.random.default_rng(7).normal(size=(Z.shape[1],) * 2))[0]
-        Q = Q.astype(np.float32)
-        wh = to_raw.__self__
-        store["Q"], store["sd"], store["Z"] = Q, (wh.head_sd, wh.tail_sd), Z @ Q
-        return Z @ Q, lambda z: to_raw(np.asarray(z) @ Q.T), lambda x: to_coords(x) @ Q
+for a, b in zip((Y, m.transform(X), back, m.score_samples(X)), out):
+    np.testing.assert_allclose(a, b, atol=1e-3 * b.std())
 
-    monkeypatch.setattr(est_mod, "raw_coords", rotated)
-    m = short().fit(X)
-    assert np.isfinite(m.embedding_).all()
-    sd = m.flow_._density_noise
-    sigma = (
-        m._cfg.density_noise * float(np.median(m.knn_dist_[:, 0])) / np.sqrt(X.shape[1])
-    )
-    want = sigma * np.sqrt(
-        (store["Q"] ** 2 * (1 / np.concatenate(store["sd"]) ** 2)[:, None]).sum(0)
-    )
-    cap = m._FROZEN["density_noise_cap"] * est_mod._axis_sd(store["Z"])
-    np.testing.assert_allclose(sd[: len(want)], np.minimum(want, cap), rtol=1e-4)
+# where the density has several peaks, rounding decides on which one the search ends
+near = np.abs(m.decode(Y[:50]) - out[-1]).max(1) < 0.01 * X.std()
+assert near.mean() >= 0.8
+m.transform_opt(X[:5], steps=2)
+m.faithful_scale(X[:20]), m.coverage_certificate(X, 9), m.energy_certificate(X, 9)
+conformal_bands(m, X[:100], Y[:5], n_draws=16)
+# pickled here, it still goes back to a GPU
+assert pickle.loads(pickle.dumps(m))._cfg.device == "cuda"
+"""
 
 
-def test_coverage_tail(fitted):
-    # the share of cells less likely than every draw, beside the verdict, which it does not change
-    m, X, _ = fitted
-    cert = m.coverage_certificate(X[:200], n_draws=19)
-    for part, n_draws in (("fibre", 19), ("map", 20000)):
-        t = cert["tail"][part]
-        assert t["nominal"] == 1 / (n_draws + 1) and t["n"] == 200
-        assert 0 <= t["share"] <= t["upper"] <= 1
-    assert cert["tail"]["fibre"]["share"] == (cert["fibre"]["ranks"] < 1 / 20).mean()
+def test_gpu_model_without_a_gpu(tmp_path):
+    X, _ = blobs(200, 40)
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    m = short(device=dev).fit(X)
+    m._cfg.device = "cuda"
+    Y, path = m.embedding_, tmp_path / "model"
+    out = [Y, m.transform(X), m.inverse_latent(m.transform_latent(X))]
+    out += [m.score_samples(X), m.decode(Y[:50])]
+    path.write_bytes(pickle.dumps((m, X, out)))
+    assert pickle.loads(path.read_bytes())[0]._device == dev
+    run_python(OPEN, str(path))
 
 
-# binary rows are compared by plain distance like all others
-def test_binary_rows():
-    from sklearn.neighbors import NearestNeighbors
-
-    X = (np.random.default_rng(0).random((200, 40)) < 0.3).astype(np.float32)
-    m = short().fit(X)
-    d = NearestNeighbors(n_neighbors=15).fit(X).kneighbors()[0]
-    np.testing.assert_allclose(m.knn_dist_, d, atol=1e-5)
-    assert m.density_sigma_ > 0 and np.isfinite(m.score_samples(X[:20])).all()
+def test_modules_come_with_the_package():
+    # the documentation calls flodr.conformal.sample_fibre after a plain import
+    names = ("audit", "conformal", "data", "fidelity", "heat", "viz")
+    run_python(f"import flodr; [getattr(flodr, m) for m in {names}]")

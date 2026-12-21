@@ -1,4 +1,4 @@
-# FloDR(axes="heat") on the CPU with short fits: the rotated start keeps the latent map exact, transform consistent
+# FloDR(axes=...) on the CPU with short fits: a rotated start keeps the latent map exact, transform consistent
 # with the layout, pickling and the density intact, and the heat coordinates agree between the CPU and GPU paths
 import pickle
 
@@ -6,9 +6,8 @@ import numpy as np
 import pytest
 import torch
 
-from flodr import FloDR
-from flodr.data import RotatedWhitening
-from flodr.heat import heat_coordinates, heat_rotation
+from flodr import FloDR, knn_search
+from flodr.heat import heat_coordinates, heat_rotation, hinge_rotation
 
 N, ITERS = 600, 40
 
@@ -23,9 +22,8 @@ def branches(n, d, seed=0):
 
 
 def short(**kw):
-    return FloDR(
-        device="cpu", random_state=0, max_iter=ITERS, verbose=False, axes="heat", **kw
-    )
+    kw = dict(axes="heat", max_iter=ITERS, advanced=dict(hid=64)) | kw
+    return FloDR(device="cpu", random_state=0, verbose=False, **kw)
 
 
 @pytest.fixture(scope="module", params=[40, 10], ids=["wide", "padded"])
@@ -37,17 +35,16 @@ def fitted(request):
 def test_fit_and_rotation(fitted):
     m, X = fitted
     assert m.embedding_.shape == (N, 2) and np.isfinite(m.embedding_).all()
-    rot = m._raw_of.__self__
-    assert isinstance(rot, RotatedWhitening)
-    np.testing.assert_allclose(rot.R.T @ rot.R, np.eye(rot.R.shape[0]), atol=1e-5)
+    R = m.flow_.axes.R.numpy()
+    np.testing.assert_allclose(R.T @ R, np.eye(len(R)), atol=1e-5)
+    assert np.abs(R - np.eye(len(R))).max() > 0.1
 
 
 def test_transform_reproduces_the_layout(fitted):
     m, X = fitted
     Y = m.transform(X[:100])
     assert Y.shape == (100, 2) and np.isfinite(Y).all()
-    if X.shape[1] >= 30:
-        np.testing.assert_allclose(Y, m.embedding_[:100], atol=1e-3)
+    np.testing.assert_allclose(Y, m.embedding_[:100], atol=1e-3)
 
 
 def test_latent_round_trip_is_exact(fitted):
@@ -77,10 +74,17 @@ def test_three_components():
     assert m.embedding_.shape == (N, 3) and np.isfinite(m.embedding_).all()
 
 
-# heat is an option, as on the benchmarks it costs class-centroid structure; the default is the
-# start fitted to the distance order
-def test_hinge_is_the_default():
-    assert FloDR().axes == "hinge"
+def test_hinge_keeps_the_distance_order():
+    # two of eight directions are much wider than the others in the input, but not in Z
+    rng = np.random.default_rng(0)
+    Z = torch.as_tensor(rng.normal(size=(600, 8)), dtype=torch.float32)
+    X = Z.clone()
+    X[:, [3, 6]] *= 6
+    R = hinge_rotation(Z, X, steps=100)
+    np.testing.assert_allclose(R.T @ R, np.eye(8), atol=1e-5)
+    assert (R[[3, 6], :2] ** 2).sum() > 1.9
+    m = short(axes="hinge").fit(X.numpy())
+    assert np.isfinite(m.embedding_).all() and m.roundtrip_ < 1e-3
 
 
 def test_rotation_is_orthogonal_and_aligned():
@@ -98,8 +102,6 @@ def test_rotation_is_orthogonal_and_aligned():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="no GPU")
 def test_heat_coordinates_cpu_matches_gpu():
-    from flodr.data import knn_search
-
     X, _ = branches(2000, 20)
     d, i = knn_search(X, 15)
     a = heat_coordinates(d, i, 2, None)
