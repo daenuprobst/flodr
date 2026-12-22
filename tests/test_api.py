@@ -242,7 +242,8 @@ def test_nonfinite_gradient_skips_the_step(monkeypatch, device):
             verbose=False,
             advanced={"hid": 64, "compile_edges": False, "threads": 2},
         ).fit(X)
-    assert len(calls) == ITERS
+    # the start layout of the four blobs and the fit itself
+    assert len(calls) == 200 + ITERS
     assert np.isfinite(m.embedding_).all()
 
 

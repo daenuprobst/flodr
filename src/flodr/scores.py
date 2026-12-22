@@ -17,6 +17,8 @@ OCTAVES = 4
 K_MAX = 2**OCTAVES - 1
 # pairs per step and in the pools they come from, geodesic sources, bins of the rank loss
 N_PAIRS, POOL, SOURCES, BINS = 50_000, 2**21, 512, 100
+# a component starts unrolled if its own plane loses this many times more neighbours
+UNROLL = 1.5
 # geodesics run on at most this many points and larger data is also scored in random parts of
 # this size; sums over the pairs of a larger map sample the far ones
 PART = 10_000
@@ -308,6 +310,35 @@ def rank_loss(d, u, weight=1.0):
     return (c * d).mean(-1), 6 * (pull * off).mean(-1)
 
 
+def procrustes(U, V):
+    # U centred and rotated onto the centred V
+    U, V = U - U.mean(0), V - V.mean(0)
+    A, _, B = torch.linalg.svd(U.T @ V)
+
+    return U @ A @ B
+
+
+def leading_pcs(X, k):
+    Xc = X - X.mean(0)
+    # float64, as eigh fails in float32 on some small components
+    V = torch.linalg.eigh((Xc.T @ Xc).double())[1][:, -k:].flip(1)
+    P = Xc @ V.to(Xc)
+
+    return torch.nn.functional.pad(P, (0, k - P.shape[1]))
+
+
+def landmark_mds(G, src, k):
+    # classical scaling of the sources src from their distances G to all points, the others
+    # placed by their distances to them
+    D = G.double() ** 2
+    L = (D[:, src] + D[:, src].T) / 2
+    mean = L.mean(0)
+    ev, V = torch.linalg.eigh(-0.5 * (L - mean - mean[:, None] + mean.mean()))
+    V = V[:, -k:] / ev[-k:].clamp_min(1e-30).sqrt()
+
+    return (-0.5 * (D - mean[:, None]).T @ V).float()
+
+
 class Target:
     # the data as the scores see it; lives during the fit only. comp numbers the connected
     # components of the 10-NN graph, pools hold random pairs with the rank of their distance
@@ -506,6 +537,52 @@ class Target:
             out.append(torch.where(rank > 0, rank.float(), far.clamp_min(k + 1)))
 
         return torch.cat(out)
+
+    def layout(self, k):
+        # the layout to start from, for the points at, or None for the leading plane. Each
+        # component comes in the one of three views that loses the fewest neighbours: its
+        # own plane, unrolled along its geodesics, or opened from its middle outwards, as a
+        # ball is peeled. The plane distorts nothing, so another view has to lose far less.
+        # Components sit where the leading plane has them, further apart by the detour
+        X, comp = self.X[self.at], self.comp[self.at]
+        plane, flat = leading_pcs(X, k), True
+        T = plane * self.detour
+
+        for c in range(len(self.comp_size)):
+            of, s = (comp == c).nonzero()[:, 0], (comp[self.src] == c).nonzero()[:, 0]
+
+            # too few sources for its geodesics, so it stays as in the plane
+            if len(s) < max(10, k + 1):
+                continue
+
+            G, E = self.G[s][:, of], self.E[s][:, of]
+            src = torch.searchsorted(of, self.src[s])
+            # opened by the tenth of the sources around the middle alone, so that what lies
+            # behind it is not folded over
+            central = G[G[:, src].amax(1).argmin(), src]
+            central = central.argsort()[: max(10, len(s) // 10)]
+            views = (
+                leading_pcs(X[of], k),
+                landmark_mds(G, src, k),
+                landmark_mds(G[central], src[central], k),
+            )
+            m = min(K_SCORE + 1, len(of))
+            true = E.topk(m, largest=False).indices[:, 1:]
+            lost = []
+
+            for U in views:
+                near = torch.cdist(U[src], U).topk(m, largest=False).indices[:, 1:]
+                miss = (near[:, :, None] != true[:, None]).all(2)
+                lost.append(miss.float().mean())
+
+            lost = torch.stack(lost)
+            lost[0] /= UNROLL
+            best = int(lost.argmin())
+            flat &= best == 0
+            shift = plane[of].mean(0) * self.detour
+            T[of] = procrustes(views[best], plane[of]) + shift
+
+        return None if flat and len(self.comp_size) == 1 else T
 
 
 class Neighbourhoods:

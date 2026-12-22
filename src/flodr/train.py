@@ -19,6 +19,7 @@ from .scores import (
     map_knn,
     pair_dist,
     pair_sq,
+    procrustes,
     rank_loss,
     ranks,
     take,
@@ -88,6 +89,8 @@ class TrainConfig:
     knn_scale: float = 10**0.25
     # fraction of draw_iters over which the kernel shrinks to that from the size of the map
     anneal_frac: float = 0.75
+    # step size of the fit to the start layout
+    fit_lr: float = 0.03
     # steps of the way back
     inverse_iters: int = 1000
     inverse_lr: float = 0.008
@@ -208,12 +211,6 @@ class Trainer:
             d2 = input_dist(target.X_full, *edges[:2]) ** 2
             self.log_radii = self.neighbour_radii(d2)
 
-        with torch.no_grad():
-            self.comp_weight = self._order_weights(self.with_regions(self.Y))
-
-        # nothing reads the geodesics after this
-        target.G = target.E = None
-
     @property
     def params(self):
         layers = (self.flow.enc_in, self.flow.trunk, self.flow.enc_out)
@@ -234,9 +231,49 @@ class Trainer:
 
         return torch.nn.functional.normalize(r - r.mean(), dim=0)
 
-    def _order_weights(self, V):
-        # weighs the three distance orders for each component by how far the map V is from
+    def regress(self, at, T, steps, lr0):
+        # fits the network to the positions T of the points at
+        goal, feats, opt = T - self.plane[at], self.feats[at], Muon(self.params)
+        lr = torch.zeros((), device=self.dev)
+        rows = torch.arange(min(len(goal), N_REF), device=self.dev)
+
+        def before(t):
+            lr.fill_(lr0 * _schedule(t / steps))
+
+            if len(rows) < len(goal):
+                rows.random_(len(goal))
+
+            return ()
+
+        def body():
+            miss = ((self.flow.offset(feats[rows]) - goal[rows]) ** 2).sum(1)
+            miss.mean().backward()
+            _step(opt, self.params, lr)
+
+        _loop(steps, before, body, self.params, "flodr, positions")
+        _warn_skipped(opt, steps)
+
+    def init_layout(self, steps=200):
+        # fits the network to the start layout, rotated and scaled onto its own plane, and
+        # weighs the three distance orders for each component by how far that layout is from
         # keeping them
+        target, cfg, at = self.target, self.cfg, self.target.at
+        T = None if cfg.axes else target.layout(cfg.k)
+
+        if T is not None:
+            P = self.plane[at]
+            scale = (P - P.mean(0)).norm() / (T - T.mean(0)).norm()
+            T = procrustes(T, P) * scale + P.mean(0)
+            self.regress(at, T, steps, cfg.fit_lr)
+
+        # nothing reads the geodesics after this
+        target.G = target.E = None
+
+        with torch.no_grad():
+            self.Y.copy_(self.plane + self.flow.offset(self.feats))
+            self.comp_weight = self._order_weights(self.with_regions(self.Y))
+
+    def _order_weights(self, V):
         target, w_geo, err = self.target, self.cfg.w_geo, []
         m = len(target.comp_size)
 
@@ -373,6 +410,7 @@ class Trainer:
         return ()
 
     def run(self, verbose):
+        self.init_layout()
         self.opt, steps = Muon(self.params), self.cfg.draw_iters
         args = (self.step, self.params, f"flodr n={self.n}", verbose)
         mode = _loop(steps, self.before_draw, *args)

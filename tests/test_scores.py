@@ -1,5 +1,5 @@
 # The map scores that the training follows, against exact ones: neighbour searches, sums over pairs,
-# errors and their gradients, and geodesics.
+# errors and their gradients, geodesics, and the layouts a fit starts from.
 
 import numpy as np
 import pytest
@@ -275,6 +275,37 @@ def test_a_point_between_two_groups_joins_nothing():
     t = target(np.concatenate([a, b, [[30, 10]]]))
     assert len(set((t.idx[-1, :10] < 600).tolist())) == 2
     assert sorted(t.comp_size.tolist()) == [600, 601]
+
+
+def test_layout():
+    # the roll starts unrolled, the flat sheet as it is, and none on top of another
+    X, pos, which = scene()
+    T = target(X).layout(2).numpy()
+
+    for c in (0, 1):
+        a, b = (pdist(v[which == c][:400]) for v in (T, pos))
+        assert spearmanr(a, b).statistic > 0.99
+
+    centre = np.array([T[which == c].mean(0) for c in range(3)])
+    r = [np.linalg.norm(T[which == c] - centre[c], axis=1).max() for c in range(3)]
+
+    for a, b in ((0, 1), (0, 2), (1, 2)):
+        assert np.linalg.norm(centre[a] - centre[b]) > r[a] + r[b]
+
+    # one flat component starts from its plane
+    assert target(X[which == 1]).layout(2) is None
+
+
+def test_layout_opens_a_ball():
+    # not pressed flat, so neighbours on the layout are close on the ball
+    torch.manual_seed(0)
+    X = torch.nn.functional.normalize(torch.randn(1000, 3), dim=1)
+
+    def reach(Y):
+        near = torch.cdist(Y, Y).topk(11, largest=False).indices[:, 1:]
+        return (X[near] - X[:, None]).norm(dim=2).mean()
+
+    assert reach(target(X).layout(2)) < 0.6 * reach(X[:, :2])
 
 
 def test_region_weights():

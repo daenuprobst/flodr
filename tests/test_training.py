@@ -31,6 +31,7 @@ def trainer_of(X, **kw):
 def test_global_loss():
     X, _, which = scene()
     trainer = trainer_of(X)
+    trainer.init_layout(20)
     trainer.draw()
     y = (3 * trainer.Y + torch.randn(len(X), 2)).requires_grad_()
 
