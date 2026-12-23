@@ -60,7 +60,7 @@ def _refitted(est, X):
     flow.axes = axes
     torch.manual_seed(est._seed)
     x = axes.coords(torch.as_tensor(X, device=est._device)).float()
-    fit_density(flow, x, est._cfg.inverse_iters, est._cfg.inverse_lr)
+    fit_density(flow, x, est._cfg.score_iters, est._cfg.inverse_lr)
     flow.double()
 
     return est

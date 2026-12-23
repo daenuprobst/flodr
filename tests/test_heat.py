@@ -5,6 +5,7 @@ import pickle
 import numpy as np
 import pytest
 import torch
+from scipy.spatial.distance import pdist
 
 from flodr import FloDR, knn_search
 from flodr.heat import heat_coordinates, heat_rotation, hinge_rotation
@@ -85,6 +86,22 @@ def test_hinge_keeps_the_distance_order():
     assert (R[[3, 6], :2] ** 2).sum() > 1.9
     m = short(axes="hinge").fit(X.numpy())
     assert np.isfinite(m.embedding_).all() and m.roundtrip_ < 1e-3
+
+
+def test_start():
+    # a bent sheet starts from its leading plane with axes="variance" and unrolled without
+    rng = np.random.default_rng(0)
+    t, h = rng.uniform(0, 5, 500), rng.uniform(0, 3, 500)
+    X = np.stack([np.cos(t), np.sin(t), h], 1).astype(np.float32)
+    plane = X @ np.linalg.svd(X - X.mean(0), full_matrices=False)[2][:2].T
+    sheet = np.stack([t, h], 1)
+
+    def corr(axes, Z):
+        m = short(axes=axes, max_iter=2).fit(X)
+        return np.corrcoef(pdist(m.embedding_), pdist(Z))[0, 1]
+
+    assert corr("variance", plane) > 0.98
+    assert corr(None, sheet) > 0.98 > corr("variance", sheet) + 0.1
 
 
 def test_rotation_is_orthogonal_and_aligned():

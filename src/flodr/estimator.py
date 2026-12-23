@@ -143,7 +143,7 @@ class FloDR(ClassNamePrefixFeaturesOutMixin, TransformerMixin, BaseEstimator):
         if self.fast and not iters:
             # max_iter and advanced still win
             cfg = raw_recipe(n=n, **kw)
-            iters = FAST * cfg.draw_iters
+            iters = FAST * (cfg.draw_iters + cfg.score_iters)
 
         return raw_recipe(iters=self.max_iter or iters, n=n, **kw)
 
@@ -166,7 +166,7 @@ class FloDR(ClassNamePrefixFeaturesOutMixin, TransformerMixin, BaseEstimator):
             )
 
         with reproducible(self._device, cfg.threads, not cfg.compile_edges):
-            self.flow_, self.step_mode_, dist, idx = train(
+            self.flow_, self.scores_, self.step_mode_, dist, idx = train(
                 torch.from_numpy(X), cfg, self.verbose
             )
 
@@ -187,7 +187,7 @@ class FloDR(ClassNamePrefixFeaturesOutMixin, TransformerMixin, BaseEstimator):
 
         # the density is fitted without input noise
         self.density_sigma_ = 0.0
-        self.n_iter_ = cfg.draw_iters
+        self.n_iter_ = cfg.draw_iters + cfg.score_iters
         self._n_features_out = cfg.k
         bad = int((~np.isfinite(self.embedding_)).any(1).sum())
 

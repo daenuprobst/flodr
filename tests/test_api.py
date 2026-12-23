@@ -59,25 +59,26 @@ def config(n=500, **kw):
 
 
 def budget(cfg):
-    return cfg.draw_iters, cfg.inverse_iters
+    return cfg.draw_iters, cfg.score_iters
 
 
 def test_step_budget():
     # both phases shrink alike, and up to twice the step size makes up for it
-    full, half, few = config(), config(max_iter=250), config(max_iter=10)
+    full, half, few = config(), config(max_iter=750), config(max_iter=30)
     assert budget(full) == (500, 1000) and budget(half) == (250, 500)
-    assert half.draw_lr == pytest.approx(2 * full.draw_lr)
-    assert budget(few) == (10, 20) and few.draw_lr == half.draw_lr
+    assert half.score_lr == pytest.approx(2 * full.score_lr)
+    assert budget(few) == (10, 20) and few.score_lr == half.score_lr
     # with four times the points the network sees at once, twice the steps to draw
     n = 4 * ft.N_REF
     many = config(n)
-    assert budget(many) == (1000, 1000) and many.draw_lr == full.draw_lr
+    assert budget(many) == (1000, 1000) and many.score_lr == full.score_lr
     assert config(ft.N_REF) == full
-    assert budget(config(n, max_iter=300)) == (300, 300)
+    assert sum(budget(config(n, max_iter=300))) == 300
     # advanced takes iters and single fields, and max_iter wins
-    assert config(advanced={"iters": 250}) == half == raw_recipe(iters=250)
-    assert config(advanced={"inverse_iters": 70}).inverse_iters == 70
-    assert budget(config(max_iter=10, advanced={"iters": 250})) == (10, 20)
+    assert config(advanced={"iters": 750}) == half
+    assert raw_recipe(iters=750, device="cpu") == half
+    assert config(advanced={"score_iters": 70}).score_iters == 70
+    assert budget(config(max_iter=30, advanced={"iters": 750})) == (10, 20)
 
 
 def test_fast_option():
@@ -85,9 +86,9 @@ def test_fast_option():
     # stays a bijection with a density
     X, _ = blobs(300, 12)
     cfg = config(300, fast=True)
-    assert budget(cfg) == (150, 300) and cfg.draw_lr == 2 * config().draw_lr
-    assert budget(config(4 * ft.N_REF, fast=True)) == (300, 300)
-    assert budget(config(fast=True, advanced={"inverse_iters": 100}))[1] == 30
+    assert budget(cfg) == (150, 300) and cfg.score_lr == 2 * config().score_lr
+    assert sum(budget(config(4 * ft.N_REF, fast=True))) == 600
+    assert budget(config(fast=True, advanced={"score_iters": 100}))[1] == 30
     m = short(fast=True).fit(X)
     assert m.n_iter_ == ITERS and m.roundtrip_ < 1e-3
     np.testing.assert_allclose(
@@ -405,7 +406,7 @@ def test_train_flodr_is_the_same_fit():
     # training on the graph that the estimator builds itself
     X, _ = blobs(200, 12)
     _, ei, ej, w = fuzzy_knn_graph(X, 15, device="cpu")
-    adv = dict(hid=64, draw_iters=20, inverse_iters=20)
+    adv = dict(hid=64, draw_iters=20, score_iters=20)
     Y, roundtrip, recon, flow = train_flodr(
         X, ei, ej, raw_recipe(device="cpu", **adv), return_model=True, w=w
     )

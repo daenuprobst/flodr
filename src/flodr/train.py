@@ -13,6 +13,9 @@ from .model import BASE_WIDTH, N_LEAD, Flow
 from .scores import (
     K_SCORE,
     N_PAIRS,
+    OCTAVES,
+    PART,
+    Neighbourhoods,
     Target,
     input_dist,
     map_grad,
@@ -89,14 +92,24 @@ class TrainConfig:
     knn_scale: float = 10**0.25
     # fraction of draw_iters over which the kernel shrinks to that from the size of the map
     anneal_frac: float = 0.75
+    # steps in which the map scores take over
+    score_iters: int = 1000
+    score_lr: float = 0.005
+    # steps between two searches on the map
+    eval_every: int = 20
     # step size of the fit to the start layout
     fit_lr: float = 0.03
-    # steps of the way back
-    inverse_iters: int = 1000
+    # Muon step size of the way back, which takes score_iters steps
     inverse_lr: float = 0.008
     # share of geodesics in the global score; regions get up to as much, distances between
     # points the rest
     w_geo: float = 0.25
+    # softness of "nearer than the k-th neighbour", in log distance
+    tau: float = 0.1
+    # weight of the neighbourhoods within random parts, which are wider, against 1 in total
+    w_part: float = 0.35
+    # least gain that counts in the weights of the scores
+    min_gain: float = 0.003
     # densMAP's density term; trades neighbours for density preservation, so off by default
     w_dens: float = 0.0
     # inputs with fewer columns get k empty ones, so that none of their own has to fill the
@@ -115,19 +128,20 @@ class TrainConfig:
 
 
 def raw_recipe(seed=0, threads=None, iters=None, n=0, **overrides):
-    # n: number of points. iters: draw_iters; both phases scale with it, and fewer steps are
-    # longer ones, up to twice
+    # n: number of points. iters: total of draw_iters and score_iters; all phases scale with
+    # it, and fewer steps are longer ones, up to twice
     cfg = TrainConfig(seed=seed, threads=threads, **overrides)
     grow = max(1.0, n / N_REF) ** 0.5
     cfg.draw_iters = round(cfg.draw_iters * grow)
 
     if iters:
-        share = iters / cfg.draw_iters
+        share = iters / (cfg.draw_iters + cfg.score_iters)
 
-        for name in ("draw_iters", "inverse_iters"):
+        for name in ("draw_iters", "score_iters"):
             setattr(cfg, name, max(1, round(share * getattr(cfg, name))))
 
         cfg.draw_lr *= min(2.0, max(1.0, 1 / share))
+        cfg.score_lr *= min(2.0, max(1.0, 1 / share))
 
     return cfg
 
@@ -196,14 +210,34 @@ class Trainer:
         self.k_unit = max(1, min(K_SCORE, round(n / 20)))
         flow.init_scales(self.feats, target.idx[:, -1])
 
-        # what changes from step to step, as tensors, so that a CUDA graph reads it
+        # large data are scored as a whole and in random parts
+        parts = round(n / PART)
+        self.views = [Neighbourhoods(target, 0)]
+
+        if parts > 1:
+            self.views.append(Neighbourhoods(target, parts))
+
+        # what changes from step to step, as tensors, so that a CUDA graph reads it; blend is
+        # how far the scores have taken over
         self.lr = torch.zeros((), device=dev)
+        self.blend = torch.zeros((), device=dev)
         self.zoom = torch.ones((), device=dev)
+        self.sizes = torch.zeros(OCTAVES, device=dev)
         self.pool_at = torch.zeros(1, dtype=torch.long, device=dev)
         self.window = torch.arange(N_PAIRS, device=dev)
 
+        # errors: recall, false and lost neighbours per view, then the global one; now and
+        # when the scores came in, and the weights that follow. Recall counts twice, the
+        # global score by w
+        shares = [1 - cfg.w_part, cfg.w_part] if parts > 1 else [1.0]
+        prior = [share * v for share in shares for v in (2.0, 1.0, 1.0)]
+        self.prior = torch.tensor(prior + [cfg.w / 2], device=dev)
+        self.err = torch.zeros_like(self.prior)
+        self.ref = torch.ones_like(self.prior)
+        self.weight = torch.zeros_like(self.prior)
+
         # the attraction ranges over the log of n against a neighbourhood, and so does what
-        # holds the map
+        # holds the map while it is drawn
         self.log_range = max(1.0, math.log(n / 15))
         self.log_radii = None
 
@@ -363,21 +397,46 @@ class Trainer:
 
         return (w * (torch.log1p(d2) + 0.5 * neg)).sum()
 
-    def step(self):
+    def step(self, scoring):
         cfg = self.cfg
         Y = self.plane + self.flow.offset(self.feats)
         self.Y.copy_(Y.detach())
         # the losses act on the map in units of the kernel
-        at = (self.zoom * self.Y).requires_grad_()
-        loss = self.log_range * cfg.w * self.global_loss(at)[0]
+        at, fade = (self.zoom * self.Y).requires_grad_(), 1 - self.blend
+        l_glob, err = self.global_loss(at)
+        # a step gone wrong must not stay in the running mean
+        self.err[-1] += 0.05 * (err - self.err[-1]).nan_to_num()
+        views, w = self.views if scoring else (), self.blend * self.weight
+        loss = (fade * self.log_range * cfg.w + w[-1]) * l_glob
 
         if self.log_radii is not None:
             corr = self.neighbour_radii(pair_sq(at, *self.edges[:2])) @ self.log_radii
-            loss = loss - 2 * cfg.w_dens * corr
+            loss = loss - 2 * cfg.w_dens * (fade + w[0] * len(self.views)) * corr
 
-        G = map_grad(at, self.target, (), (), self.infonce)
-        Y.backward(self.zoom * (G + torch.autograd.grad(loss, at)[0]))
+        def draw(y, Z):
+            return fade * self.infonce(y, Z)
+
+        G = map_grad(at, self.target, views, w[2:-1:3], draw)
+        G = G + torch.autograd.grad(loss, at)[0]
+        G = self.zoom * (
+            G
+            + sum(
+                v.recall_grad(at.detach(), self.sizes, cfg.tau, u)
+                for v, u in zip(views, w.split(3))
+            )
+        )
+
+        Y.backward(G)
         _step(self.opt, self.params, self.lr)
+
+    @torch.no_grad()
+    def evaluate(self, which):
+        # new points for some views, their neighbours on the current map and the errors there
+        self.Y.copy_(self.plane + self.flow.offset(self.feats))
+
+        for c in which:
+            self.views[c].resample()
+            self.err[3 * c : 3 * c + 3] = self.views[c].evaluate(self.Y)
 
     @torch.no_grad()
     def rescale(self, q):
@@ -407,16 +466,73 @@ class Trainer:
         if t % 10 == 0:
             self.rescale(min(1, q / cfg.anneal_frac))
 
-        return ()
+        return (False,)
+
+    def before_score(self, t, rng):
+        cfg, q, views = self.cfg, t / self.cfg.score_iters, self.views
+        self.blend.fill_((t + 1) / cfg.score_iters)
+        self.draw(t)
+
+        if t % 10 == 0:
+            self.rescale(1)
+
+        self.lr.copy_(cfg.score_lr * _schedule(q) / self.zoom)
+
+        if t % cfg.eval_every == 0:
+            # the views take turns
+            self.evaluate(
+                [t // cfg.eval_every % len(views)] if t else range(len(views))
+            )
+
+            if t == 0:
+                self.ref.copy_(self.err)
+
+            # Nash bargaining: the largest product of the gains needs neither units nor
+            # targets. Its log continues below 0 with the same slope and curvature, so a
+            # score that falls behind its start is pulled back
+            gain = self.ref - self.err
+            w = self.prior * (1 + (-gain).clamp_min(0) / cfg.min_gain)
+            w = w / (gain.clamp_min(0) + cfg.min_gain)
+            self.weight.copy_(w * 20 / (w * self.ref).sum())
+
+        low = 2 ** np.arange(OCTAVES)
+        sizes = np.minimum(rng.integers(low, 2 * low), self.target.idx.shape[1])
+        self.sizes.copy_(torch.as_tensor(sizes))
+
+        for v in views:
+            torch.randint(0, v.k, (len(v.pick),), out=v.pick)
+
+        return (True,)
 
     def run(self, verbose):
+        cfg, rng = self.cfg, np.random.default_rng(self.cfg.seed)
+        steps = cfg.draw_iters + cfg.score_iters
         self.init_layout()
-        self.opt, steps = Muon(self.params), self.cfg.draw_iters
-        args = (self.step, self.params, f"flodr n={self.n}", verbose)
-        mode = _loop(steps, self.before_draw, *args)
+        self.opt = Muon(self.params)
+
+        def before(t):
+            if t < cfg.draw_iters:
+                return self.before_draw(t)
+
+            return self.before_score(t - cfg.draw_iters, rng)
+
+        name = f"flodr n={self.n}"
+        mode = _loop(steps, before, self.step, self.params, name, verbose)
         _warn_skipped(self.opt, steps)
 
+        with torch.no_grad():
+            self.Y.copy_(self.plane + self.flow.offset(self.feats))
+
         return mode
+
+    def scores(self):
+        self.evaluate(range(len(self.views)))
+        i, j, u = self.target.pairs
+        err = rank_loss(pair_dist(self.Y, i, j), u)[1]
+        names = ("neighbours", "trustworthiness", "continuity", "distances")
+        errors = (self.views[0].lost, self.err[1], self.err[2], err)
+
+        return {name: 1 - float(e) for name, e in zip(names, errors)}
 
 
 def fit_density(flow, x, steps, lr0, batch=1024, near=1.3, wide=10.0, verbose=False):
@@ -522,8 +638,8 @@ def fit_density(flow, x, steps, lr0, batch=1024, near=1.3, wide=10.0, verbose=Fa
 
 def train(X, cfg, verbose=False, edges=None):
     # X best lies on the CPU, the device then holds only what a phase needs. edges replaces
-    # UMAP's graph. Returns the flow, how the steps ran and the 15 nearest neighbours,
-    # distances first
+    # UMAP's graph. Returns the flow, the scores, how the steps ran and the 15 nearest
+    # neighbours, distances first
     torch.manual_seed(cfg.seed)
     # fewer rows at a time where they are wide
     chunks = X.split(max(1, min(2**12, 2**25 // X.shape[1])))
@@ -565,6 +681,7 @@ def train(X, cfg, verbose=False, edges=None):
         # the trainer keeps what it needs of them
         X = x = lead = target = None
         mode = trainer.run(verbose)
+        scores = trainer.scores()
         del trainer
         x = coords()
 
@@ -576,13 +693,13 @@ def train(X, cfg, verbose=False, edges=None):
             if gap.any():
                 flow.gap.copy_(gap[gap > 0].median())
 
-        fit_density(flow, x, cfg.inverse_iters, cfg.inverse_lr, verbose=verbose)
+        fit_density(flow, x, cfg.score_iters, cfg.inverse_lr, verbose=verbose)
     finally:
         torch.backends.cuda.matmul.allow_tf32 = tf32
         # or PyTorch keeps the memory of the fit from other programs
         torch.cuda.empty_cache()
 
-    return flow, mode, *knn
+    return flow, scores, mode, *knn
 
 
 def train_flodr(
