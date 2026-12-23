@@ -110,6 +110,17 @@ def test_residual_law(flow):
     assert float(inside.double().mean()) == pytest.approx(want, abs=0.01)
 
 
+def test_widened_network_is_the_same_map(flow):
+    f, X = flow
+    x = f.axes.coords(X).float()
+    feats = f.float().features(x)
+    wide = f.widened(40, feats, torch.arange(len(X)).roll(1))
+    assert wide.enc_in.weight.shape[0] == 40
+    torch.testing.assert_close(
+        wide.offset(feats), f.offset(feats), atol=1e-5, rtol=1e-5
+    )
+
+
 def test_solve_residual(flow):
     # through a linear encoder the solution is the normal's conditional mean given the position
     f, X = flow

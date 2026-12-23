@@ -644,7 +644,8 @@ class Neighbourhoods:
             for at, cand in zip(self.anchor.split(self.pop), self.cand.split(self.pop)):
                 cand.copy_(at[map_knn(Y[at], cand.shape[1])])
         else:
-            self.cand.copy_(map_knn(Y, self.cand.shape[1])[self.anchor])
+            self.found = map_knn(Y, self.cand.shape[1])
+            self.cand.copy_(self.found[self.anchor])
 
         self.rank.copy_(
             self.target.input_ranks(self.anchor, self.cand, self.true, self.pop)

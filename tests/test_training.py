@@ -4,9 +4,10 @@
 import numpy as np
 import pytest
 import torch
-from scipy.stats import kstest
+from scipy.stats import kstest, spearmanr
 
 import flodr.train as ft
+from flodr import FloDR
 from flodr.data import Axes, fuzzy_graph, knn_query
 from flodr.model import N_LEAD, Flow
 from flodr.scores import Target, pair_dist, pair_sq, rank_loss
@@ -129,3 +130,13 @@ def test_density_of_noise_of_all_sizes():
 
     ranks = torch.stack(below).double().mean(0)
     assert kstest(ranks, "uniform").statistic < 0.1
+
+
+@GPU
+def test_few_points():
+    # the 10th neighbour of 20 points lies across the map, and steps of that length shuffle it
+    X = np.random.default_rng(0).normal(size=(20, 6)).astype(np.float32)
+    m = FloDR(random_state=0, device="cuda", density=False, verbose=False).fit(X)
+    i, j = np.triu_indices(20, 1)
+    a, b = (np.linalg.norm(v[i] - v[j], axis=1) for v in (X, m.embedding_))
+    assert spearmanr(a, b).statistic > 0.8

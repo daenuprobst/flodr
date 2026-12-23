@@ -97,7 +97,10 @@ class TrainConfig:
     score_lr: float = 0.005
     # steps between two searches on the map
     eval_every: int = 20
-    # step size of the fit to the start layout
+    # steps of the points' own offsets, in distances to their 10th neighbour
+    offset_lr: float = 0.1
+    # steps in which the network learns where the points ended up, scaled like draw_iters
+    fit_iters: int = 800
     fit_lr: float = 0.03
     # Muon step size of the way back, which takes score_iters steps
     inverse_lr: float = 0.008
@@ -137,7 +140,7 @@ def raw_recipe(seed=0, threads=None, iters=None, n=0, **overrides):
     if iters:
         share = iters / (cfg.draw_iters + cfg.score_iters)
 
-        for name in ("draw_iters", "score_iters"):
+        for name in ("draw_iters", "score_iters", "fit_iters"):
             setattr(cfg, name, max(1, round(share * getattr(cfg, name))))
 
         cfg.draw_lr *= min(2.0, max(1.0, 1 / share))
@@ -208,6 +211,12 @@ class Trainer:
         # the neighbour that sets the unit of the map, the 10th; of 20 points that one lies
         # across the map, so fewer than 200 take a nearer one
         self.k_unit = max(1, min(K_SCORE, round(n / 20)))
+        # each point's own offset from the network's answer with its first and second moment,
+        # its distance to the k_unit-th neighbour and the length of a step
+        self.offset, self.m = torch.zeros_like(self.Y), torch.zeros_like(self.Y)
+        self.v = torch.zeros((n, 1), device=dev)
+        self.radius = torch.zeros(n, device=dev)
+        self.pace = torch.zeros((), device=dev)
         flow.init_scales(self.feats, target.idx[:, -1])
 
         # large data are scored as a whole and in random parts
@@ -265,7 +274,7 @@ class Trainer:
 
         return torch.nn.functional.normalize(r - r.mean(), dim=0)
 
-    def regress(self, at, T, steps, lr0):
+    def regress(self, at, T, weight, steps, lr0):
         # fits the network to the positions T of the points at
         goal, feats, opt = T - self.plane[at], self.feats[at], Muon(self.params)
         lr = torch.zeros((), device=self.dev)
@@ -281,7 +290,7 @@ class Trainer:
 
         def body():
             miss = ((self.flow.offset(feats[rows]) - goal[rows]) ** 2).sum(1)
-            miss.mean().backward()
+            (weight[rows] * miss).mean().backward()
             _step(opt, self.params, lr)
 
         _loop(steps, before, body, self.params, "flodr, positions")
@@ -298,7 +307,8 @@ class Trainer:
             P = self.plane[at]
             scale = (P - P.mean(0)).norm() / (T - T.mean(0)).norm()
             T = procrustes(T, P) * scale + P.mean(0)
-            self.regress(at, T, steps, cfg.fit_lr)
+            ones = torch.ones(len(T), device=self.dev)
+            self.regress(at, T, ones, steps, cfg.fit_lr)
 
         # nothing reads the geodesics after this
         target.G = target.E = None
@@ -400,8 +410,8 @@ class Trainer:
     def step(self, scoring):
         cfg = self.cfg
         Y = self.plane + self.flow.offset(self.feats)
-        self.Y.copy_(Y.detach())
-        # the losses act on the map in units of the kernel
+        self.Y.copy_(Y.detach() + self.offset)
+        # the losses act on the map with the offsets, in units of the kernel
         at, fade = (self.zoom * self.Y).requires_grad_(), 1 - self.blend
         l_glob, err = self.global_loss(at)
         # a step gone wrong must not stay in the running mean
@@ -428,15 +438,29 @@ class Trainer:
 
         Y.backward(G)
         _step(self.opt, self.params, self.lr)
+        self.move(G)
+
+    @torch.no_grad()
+    def move(self, G):
+        # all offsets take steps of about one length, as points under a weak pull are as far
+        # from their places as the others
+        G = G.nan_to_num()
+        self.m.lerp_(G, 0.1)
+        self.v.lerp_((G**2).sum(1, True), 0.05)
+        self.offset.sub_(self.pace * self.m / (self.v.sqrt() + 1e-30))
 
     @torch.no_grad()
     def evaluate(self, which):
         # new points for some views, their neighbours on the current map and the errors there
-        self.Y.copy_(self.plane + self.flow.offset(self.feats))
+        self.Y.copy_(self.plane + self.flow.offset(self.feats) + self.offset)
 
         for c in which:
             self.views[c].resample()
             self.err[3 * c : 3 * c + 3] = self.views[c].evaluate(self.Y)
+
+        if 0 in which:
+            kth = self.views[0].found[:, self.k_unit - 1]
+            self.radius.copy_((self.Y - self.Y[kth]).norm(dim=1))
 
     @torch.no_grad()
     def rescale(self, q):
@@ -465,6 +489,12 @@ class Trainer:
 
         if t % 10 == 0:
             self.rescale(min(1, q / cfg.anneal_frac))
+
+        if t and t % max(1, cfg.draw_iters // 10) == 0:
+            self.evaluate([0])
+
+        # the network arranges the whole before the points get offsets of their own
+        self.pace.copy_(cfg.offset_lr * fall * (q >= 0.5) * _median(self.radius))
 
         return (False,)
 
@@ -495,6 +525,7 @@ class Trainer:
             w = w / (gain.clamp_min(0) + cfg.min_gain)
             self.weight.copy_(w * 20 / (w * self.ref).sum())
 
+        self.pace.copy_(cfg.offset_lr * _schedule(q) * _median(self.radius))
         low = 2 ** np.arange(OCTAVES)
         sizes = np.minimum(rng.integers(low, 2 * low), self.target.idx.shape[1])
         self.sizes.copy_(torch.as_tensor(sizes))
@@ -521,11 +552,54 @@ class Trainer:
         _warn_skipped(self.opt, steps)
 
         with torch.no_grad():
-            self.Y.copy_(self.plane + self.flow.offset(self.feats))
+            self.Y.copy_(self.plane + self.flow.offset(self.feats) + self.offset)
 
         return mode
 
+    def fit_positions(self):
+        # the network learns where the points ended up. More points take more steps, and
+        # more units to hold their positions
+        cfg, T = self.cfg, self.Y.clone()
+        hid = round(cfg.hid * max(1.0, self.n / (2 * N_REF)) ** 0.5)
+        steps = round(cfg.fit_iters * max(1.0, self.n / N_REF) ** 0.5)
+
+        if hid > cfg.hid:
+            self.flow = self.flow.widened(hid, self.feats, self.target.idx[:, -1])
+
+        # misses count against the distance to the neighbours
+        unit, params = _median(self.radius), self.params
+        weight = 1 / (self.radius / unit).clamp_min(0.02)
+
+        @torch.no_grad()
+        def missed():
+            d = (self.plane + self.flow.offset(self.feats) - T).norm(dim=1)
+
+            return float((weight * d).median() / unit)
+
+        miss = missed()
+
+        # rounds of ever smaller steps until the median miss is a fiftieth of that distance;
+        # a round whose steps are too long for what the network already holds is undone
+        for r in range(3):
+            if miss <= 0.02:
+                break
+
+            held = [p.detach().clone() for p in params]
+            n_steps = cfg.fit_iters if r else steps
+            self.regress(slice(None), T, weight, n_steps, cfg.fit_lr / 4**r)
+            now = missed()
+
+            if now < miss:
+                miss = now
+                continue
+
+            with torch.no_grad():
+                torch._foreach_copy_(params, held)
+
+        return self.flow
+
     def scores(self):
+        self.offset.zero_()
         self.evaluate(range(len(self.views)))
         i, j, u = self.target.pairs
         err = rank_loss(pair_dist(self.Y, i, j), u)[1]
@@ -681,7 +755,7 @@ def train(X, cfg, verbose=False, edges=None):
         # the trainer keeps what it needs of them
         X = x = lead = target = None
         mode = trainer.run(verbose)
-        scores = trainer.scores()
+        flow, scores = trainer.fit_positions(), trainer.scores()
         del trainer
         x = coords()
 

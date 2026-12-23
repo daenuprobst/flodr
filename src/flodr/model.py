@@ -69,6 +69,21 @@ class Flow(torch.nn.Module):
         at = torch.randint(0, len(feats), (len(b),), device=feats.device)
         b.copy_(-(w * feats[at]).sum(1))
 
+    @torch.no_grad()
+    def widened(self, hid, feats, far_nn):
+        # the same function with more hidden units, which nothing reads at first
+        flow = Flow(self.axes, self.k, hid, len(self.trunk) + 1).to(feats.device)
+        flow.init_scales(feats, far_nn)
+        layers = (self.enc_in, *self.trunk, self.enc_out)
+
+        for new, old in zip((flow.enc_in, *flow.trunk, flow.enc_out), layers):
+            n_out, n_in = old.weight.shape
+            new.weight[:n_out, n_in:] = 0
+            new.weight[:n_out, :n_in] = old.weight
+            new.bias[:n_out] = old.bias
+
+        return flow
+
     def _hidden(self, h):
         out = [torch.tanh_(h)]
 
