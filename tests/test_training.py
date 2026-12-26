@@ -84,6 +84,75 @@ def test_density_term():
     assert np.corrcoef(a, b)[0, 1] > 0.9
 
 
+def test_tightness():
+    # a group counts by itself: moved or scaled as a whole it changes nothing, but shorter edges do
+    X, _, which = scene()
+    trainer = trainer_of(X)
+    trainer.draw()
+    (i, j), other = trainer.mutual, trainer.other
+    assert (which[i] == which[j]).all() and (which[i] == which[other]).all()
+    assert (other != i).all()
+    # every edge in both directions, and only between the 15 nearest
+    pairs = set(zip(i.tolist(), j.tolist()))
+    assert pairs == {(b, a) for a, b in pairs}
+    assert (trainer.target.idx[i, :15] == j[:, None]).any(1).all()
+    share = len(i) / (15 * len(X))
+    assert float(trainer.share.sum()) == pytest.approx(share, abs=1e-5)
+
+    y = torch.randn(len(X), 2)
+    scale, shift = torch.tensor([0.1, 1, 7]), torch.tensor([3.0, 0, 50])
+    moved = y * scale[which][:, None] + shift[which][:, None]
+    loss = trainer.tightness(y)
+    torch.testing.assert_close(loss, trainer.tightness(moved), rtol=0, atol=1e-4)
+    y.requires_grad_()
+    g = torch.autograd.grad(trainer.tightness(y), y)[0]
+    better = (y - 0.1 * g / g.norm(dim=1).max()).detach()
+    assert trainer.tightness(better) < loss
+
+
+def test_tightness_does_not_shrink_to_dots():
+    # an even disc pulled by nothing else ends with its edges near the second neighbour's distance
+    torch.manual_seed(0)
+    X = torch.randn(500, 2)
+    X = X / X.norm(dim=1, keepdim=True) * torch.rand(500, 1) ** 0.5
+    trainer = trainer_of(torch.cat([X, torch.zeros(500, 6)], 1))
+    y = X.clone().requires_grad_()
+    opt = torch.optim.Adam([y], lr=0.01)
+
+    for _ in range(200):
+        trainer.draw()
+        y.grad = torch.autograd.grad(trainer.tightness(y), y)[0]
+        opt.step()
+
+    y = y.detach()
+    edge = pair_dist(y, *trainer.mutual).median() / torch.pdist(y).mean()
+    assert 0.9 < edge / (2 / 500) ** 0.5 < 1.2
+
+
+def test_tightness_opens_no_false_gap():
+    # two groups joined by a thin bridge: moving them apart gains only as long as the map has them
+    # closer than the data do
+    torch.manual_seed(0)
+    X = torch.cat([torch.randn(300, 5), torch.randn(300, 5), torch.zeros(60, 5)])
+    X[300:600, 0] += 12
+    X[600:, 0] = torch.linspace(0, 12, 60)
+    trainer, right, pull = trainer_of(X), X[:, 0] > 6, []
+    assert len(trainer.share) == 1
+
+    for wider in (-6.0, 6.0, 20.0):
+        y = X[:, :2] + right[:, None] * torch.tensor([wider, 0.0])
+        y = (y - y.mean(0)).requires_grad_()
+        g = 0
+
+        for _ in range(20):
+            trainer.draw()
+            g = g + torch.autograd.grad(trainer.tightness(y), y)[0]
+
+        pull.append(float(g[right, 0].sum()))
+
+    assert pull[0] < 0 < min(pull[1:])
+
+
 def density_of(X, n):
     # fitted to the first n rows of X; its coordinates of these and of the others
     axes = Axes(X[:n], 2, N_LEAD, pad=0)

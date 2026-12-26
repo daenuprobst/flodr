@@ -17,7 +17,9 @@ from .scores import (
     PART,
     Neighbourhoods,
     Target,
+    components,
     input_dist,
+    leading_pcs,
     map_grad,
     map_knn,
     pair_dist,
@@ -246,13 +248,42 @@ class Trainer:
         self.weight = torch.zeros_like(self.prior)
 
         # the attraction ranges over the log of n against a neighbourhood, and so does what
-        # holds the map while it is drawn
+        # holds the map while it is drawn. recall says by what: the more the map keeps, the
+        # more by the distance orders, the rest by the tightness
         self.log_range = max(1.0, math.log(n / 15))
+        self.recall = torch.ones((), device=dev)
+        self._init_groups()
         self.log_radii = None
 
         if cfg.w_dens:
             d2 = input_dist(target.X_full, *edges[:2]) ** 2
             self.log_radii = self.neighbour_radii(d2)
+
+    def _init_groups(self):
+        # mutual edges, between points among each other's 15 nearest, sorted by the group
+        # that they connect: where a group's edges begin and how many it has
+        n, dev, idx = self.n, self.dev, self.target.idx[:, :15]
+        mutual = torch.cat(
+            [
+                (idx[v] == i[:, None, None]).any(2)
+                for i, v in zip(self.target.ids.split(20_000), idx.split(20_000))
+            ]
+        )
+        i, j = self.target.ids[:, None].expand_as(idx)[mutual], idx[mutual]
+        label = components(i, j, n)
+        group, order = label[i].sort(stable=True)
+        name, size = torch.unique_consecutive(group, return_counts=True)
+        self.mutual = i[order], j[order]
+        self.group = torch.arange(len(size), device=dev).repeat_interleave(size)
+        self.first = (size.cumsum(0) - size)[self.group]
+        self.count = size[self.group]
+        self.other = self.mutual[1].clone()
+        # an edge that is not mutual counts as no shorter than chance
+        self.share = size / idx.numel()
+        # the second neighbour's distance in an even ball of the group's points, against its
+        # radius, for the mean over its edges
+        self.even = (2 / torch.bincount(label)[name]) ** (1 / self.cfg.k) / size
+        self.X_lead = leading_pcs(self.target.X, 16)
 
     @property
     def params(self):
@@ -393,6 +424,13 @@ class Trainer:
     def draw(self, t=0):
         torch.randint(0, len(self.target.pairs[0]) - N_PAIRS, (1,), out=self.pool_at)
 
+        # each mutual edge is held against a random end of its group, or its own where that
+        # is its beginning
+        i, j = self.mutual
+        u = torch.rand(len(i), dtype=torch.float64, device=self.dev)
+        other = j[self.first + (u * self.count).long()]
+        self.other.copy_(torch.where(other == i, j, other))
+
         if t % 10 == 0:
             self.target.blocks.partition(self.Y)
 
@@ -407,6 +445,29 @@ class Trainer:
 
         return (w * (torch.log1p(d2) + 0.5 * neg)).sum()
 
+    def tightness(self, Y):
+        # log mean length of a group's mutual edges against random pairs of the group. Both
+        # are bounded, so that groups neither shrink to dots nor fly apart: an edge is short
+        # enough at the second neighbour's distance in an even ball, and only pairs that the
+        # map has closer than the input count
+        i, j = self.mutual
+
+        def total(v):
+            return torch.zeros_like(self.share).index_add(0, self.group, v)
+
+        near, apart = pair_dist(Y, i, j), pair_dist(Y, i, self.other)
+
+        with torch.no_grad():
+            d_in, whole = pair_dist(self.X_lead, i, self.other), total(apart)
+            # a map just like the input counts all of them
+            limit = 1.001 * d_in * whole[self.group]
+            close = apart * total(d_in)[self.group] <= limit
+            even = (self.even * whole)[self.group]
+
+        ratio = total(torch.maximum(near, even)) / total(apart * close)
+
+        return self.share @ ratio.log()
+
     def step(self, scoring):
         cfg = self.cfg
         Y = self.plane + self.flow.offset(self.feats)
@@ -416,8 +477,9 @@ class Trainer:
         l_glob, err = self.global_loss(at)
         # a step gone wrong must not stay in the running mean
         self.err[-1] += 0.05 * (err - self.err[-1]).nan_to_num()
+        hold = cfg.w * l_glob + 0.55 * (1 - self.recall) * self.tightness(at)
         views, w = self.views if scoring else (), self.blend * self.weight
-        loss = (fade * self.log_range * cfg.w + w[-1]) * l_glob
+        loss = fade * self.log_range * self.recall * hold + w[-1] * l_glob
 
         if self.log_radii is not None:
             corr = self.neighbour_radii(pair_sq(at, *self.edges[:2])) @ self.log_radii
@@ -492,6 +554,7 @@ class Trainer:
 
         if t and t % max(1, cfg.draw_iters // 10) == 0:
             self.evaluate([0])
+            self.recall.lerp_(1 - self.views[0].lost, 0.3)
 
         # the network arranges the whole before the points get offsets of their own
         self.pace.copy_(cfg.offset_lr * fall * (q >= 0.5) * _median(self.radius))
