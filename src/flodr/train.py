@@ -18,10 +18,13 @@ from .scores import (
     Neighbourhoods,
     Target,
     components,
+    heat_overlap,
     input_dist,
     leading_pcs,
     map_grad,
     map_knn,
+    midpoint_gap,
+    midpoint_knn,
     pair_dist,
     pair_sq,
     procrustes,
@@ -161,6 +164,16 @@ def _median(r):
     return r.where(r > 0, torch.nan).nanmedian().nan_to_num(1)
 
 
+def attraction(d2, w, overlap):
+    # the share of an edge whose ends diffuse to the same points pulls at any length, the
+    # rest lets go with its length: gaps open where the data have some, not between points
+    # with the same neighbours
+    a = w * overlap
+    held = 2 * a.sum() * torch.log((a * (1 + d2).sqrt()).sum() / a.sum())
+
+    return held + ((w - a) * torch.log1p(d2)).sum()
+
+
 def _step(opt, params, lr):
     norm = torch.nn.utils.clip_grad_norm_(params, 5.0, foreach=True)
     opt.step(torch.isfinite(norm), lr)
@@ -237,12 +250,12 @@ class Trainer:
         self.pool_at = torch.zeros(1, dtype=torch.long, device=dev)
         self.window = torch.arange(N_PAIRS, device=dev)
 
-        # errors: recall, false and lost neighbours per view, then the global one; now and
-        # when the scores came in, and the weights that follow. Recall counts twice, the
+        # errors: recall, false and lost neighbours per view, false gaps, the global one; now
+        # and when the scores came in, and the weights that follow. Recall counts twice, the
         # global score by w
         shares = [1 - cfg.w_part, cfg.w_part] if parts > 1 else [1.0]
         prior = [share * v for share in shares for v in (2.0, 1.0, 1.0)]
-        self.prior = torch.tensor(prior + [cfg.w / 2], device=dev)
+        self.prior = torch.tensor(prior + [1.0, cfg.w / 2], device=dev)
         self.err = torch.zeros_like(self.prior)
         self.ref = torch.ones_like(self.prior)
         self.weight = torch.zeros_like(self.prior)
@@ -252,7 +265,13 @@ class Trainer:
         # more by the distance orders, the rest by the tightness
         self.log_range = max(1.0, math.log(n / 15))
         self.recall = torch.ones((), device=dev)
+        self.overlap = heat_overlap(target.idx[:, :15], *edges[:2])
         self._init_groups()
+
+        # edges whose midpoints are checked in a step, and the neighbours there on the map
+        self.mid = torch.zeros(4096, dtype=torch.long, device=dev)
+        near = max(1, min(K_SCORE, n - 2))
+        self.mid_idx = torch.zeros((3 * 4096, near), dtype=torch.long, device=dev)
         self.log_radii = None
 
         if cfg.w_dens:
@@ -443,7 +462,7 @@ class Trainer:
         p = 1 / (1 + d2)
         neg = torch.log(p + take(Z, i)) + torch.log(p + take(Z, j))
 
-        return (w * (torch.log1p(d2) + 0.5 * neg)).sum()
+        return attraction(d2, w, self.overlap) + (w * 0.5 * neg).sum()
 
     def tightness(self, Y):
         # log mean length of a group's mutual edges against random pairs of the group. Both
@@ -468,6 +487,13 @@ class Trainer:
 
         return self.share @ ratio.log()
 
+    def gap_loss(self, Y):
+        # how much emptier the map is than the input at the midpoints of edges
+        i, j, gap = (v[self.mid] for v in self.target.mid)
+        v = (midpoint_gap(Y, i, j, self.mid_idx) - gap).clamp_min(0)
+
+        return ((1 + v**2).sqrt() - 1).mean()
+
     def step(self, scoring):
         cfg = self.cfg
         Y = self.plane + self.flow.offset(self.feats)
@@ -481,6 +507,9 @@ class Trainer:
         views, w = self.views if scoring else (), self.blend * self.weight
         loss = fade * self.log_range * self.recall * hold + w[-1] * l_glob
 
+        if scoring:
+            loss = loss + w[-2] * self.gap_loss(at)
+
         if self.log_radii is not None:
             corr = self.neighbour_radii(pair_sq(at, *self.edges[:2])) @ self.log_radii
             loss = loss - 2 * cfg.w_dens * (fade + w[0] * len(self.views)) * corr
@@ -488,7 +517,7 @@ class Trainer:
         def draw(y, Z):
             return fade * self.infonce(y, Z)
 
-        G = map_grad(at, self.target, views, w[2:-1:3], draw)
+        G = map_grad(at, self.target, views, w[2:-2:3], draw)
         G = G + torch.autograd.grad(loss, at)[0]
         G = self.zoom * (
             G
@@ -523,6 +552,11 @@ class Trainer:
         if 0 in which:
             kth = self.views[0].found[:, self.k_unit - 1]
             self.radius.copy_((self.Y - self.Y[kth]).norm(dim=1))
+
+        torch.randint(0, len(self.target.mid[0]), (len(self.mid),), out=self.mid)
+        i, j = (v[self.mid] for v in self.target.mid[:2])
+        self.mid_idx.copy_(midpoint_knn(self.Y, self.views[0].found, i, j))
+        self.err[-2] = self.gap_loss(self.Y)
 
     @torch.no_grad()
     def rescale(self, q):

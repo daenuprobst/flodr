@@ -10,7 +10,7 @@ import flodr.train as ft
 from flodr import FloDR
 from flodr.data import Axes, fuzzy_graph, knn_query
 from flodr.model import N_LEAD, Flow
-from flodr.scores import Target, pair_dist, pair_sq, rank_loss
+from flodr.scores import Target, map_knn, midpoint_knn, pair_dist, pair_sq, rank_loss
 from flodr.train import TrainConfig, Trainer
 
 from test_scores import scene
@@ -82,6 +82,27 @@ def test_density_term():
     count = np.log(np.bincount(i, minlength=400) + np.bincount(j, minlength=400))
     a, b = radii(X) - count, radii(y.detach().numpy()) - count
     assert np.corrcoef(a, b)[0, 1] > 0.9
+
+
+def test_gap_loss():
+    # a flat sheet shown as it is has no false gaps, a torn one has some
+    X = np.zeros((2000, 3), np.float32)
+    X[:, :2] = np.random.default_rng(0).random((2000, 2))
+    trainer, loss = trainer_of(X), []
+
+    for tear in (0.0, 0.2):
+        y = torch.as_tensor(X[:, :2])
+        y = y + tear * (y[:, :1] > 0.5) * torch.tensor([1.0, 0.0])
+        torch.randint(0, len(trainer.target.mid[0]), (4096,), out=trainer.mid)
+        i, j = (v[trainer.mid] for v in trainer.target.mid[:2])
+        trainer.mid_idx.copy_(midpoint_knn(y, map_knn(y, 12), i, j))
+        y.requires_grad_()
+        loss.append(trainer.gap_loss(y))
+
+    assert loss[0] < 1e-6 and loss[1] > 1e-3
+    g = torch.autograd.grad(loss[1], y)[0]
+    better = (y - 0.002 * g / g.norm(dim=1).max()).detach()
+    assert trainer.gap_loss(better) < loss[1]
 
 
 def test_tightness():

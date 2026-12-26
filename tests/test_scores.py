@@ -108,6 +108,35 @@ def test_sampled_pairs_are_unbiased(monkeypatch, device):
     assert ((got - want).norm(dim=1) < 0.03 * want.norm(dim=1)).all()
 
 
+def test_heat_overlap():
+    # against its definition with whole matrices
+    idx = knn_query(torch.as_tensor(blobs(300, 5)), 15)[1]
+    P = torch.eye(300, dtype=torch.float64)
+    P[torch.arange(300)[:, None], idx] = 1
+    H = P / P.sum(0) @ P.T
+    i, j = torch.arange(300).repeat_interleave(15), idx.flatten()
+    want = H[i, j] ** 2 / (H[i, i] * H[j, j])
+    got = fs.heat_overlap(idx, i, j).double()
+    torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("dim", [2, 5])
+def test_midpoint_gap(dim):
+    # against a search among all others
+    V = torch.as_tensor(blobs(400, dim))
+    idx = knn_query(V, 20)[1]
+    i, j = torch.arange(60), idx[:60, 3]
+
+    def log_d2(q):
+        d2 = torch.cdist(q.double(), V.double()) ** 2
+        d2.scatter_(1, torch.stack([i, j], 1), torch.inf)
+        return d2.topk(10, largest=False).values.mean(1).log()
+
+    want = log_d2((V[i] + V[j]) / 2) - (log_d2(V[i]) + log_d2(V[j])) / 2
+    got = fs.midpoint_gap(V, i, j, fs.midpoint_knn(V, idx, i, j))
+    torch.testing.assert_close(got.double(), want / 2, rtol=1e-4, atol=1e-4)
+
+
 def test_geodesics():
     X = torch.as_tensor(np.random.default_rng(0).normal(size=(300, 4)))
     dist, idx = knn_query(X.float(), 5)

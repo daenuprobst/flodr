@@ -19,6 +19,8 @@ K_MAX = 2**OCTAVES - 1
 N_PAIRS, POOL, SOURCES, BINS = 50_000, 2**21, 512, 100
 # a component starts unrolled if its own plane loses this many times more neighbours
 UNROLL = 1.5
+# edges whose midpoints are checked for false gaps
+N_MID = 2**15
 # geodesics run on at most this many points and larger data is also scored in random parts of
 # this size; sums over the pairs of a larger map sample the far ones
 PART = 10_000
@@ -225,6 +227,63 @@ def map_knn(Y, k, block=256, wide=2048):
     return out
 
 
+def heat_overlap(idx, i, j, chunk=2**16):
+    # the overlap of one diffusion step from i and one from j, squared and relative to each
+    # one's own: a step stays or moves to a neighbour, all as likely. 1 when both have the
+    # same neighbours, little when they share a hub only
+    own = torch.cat([torch.arange(len(idx), device=idx.device)[:, None], idx], 1)
+    inv = 1 / torch.bincount(own.flatten(), minlength=len(idx)).float()
+    norm, out = inv[own].sum(1), []
+
+    for a, b in zip(i.split(chunk), j.split(chunk)):
+        shared = (own[a][:, :, None] == own[b][:, None]).any(2)
+        out.append((shared * inv[own[a]]).sum(1) ** 2 / (norm[a] * norm[b]))
+
+    return torch.cat(out)
+
+
+def midpoint_knn(V, idx, i, j):
+    # the K_SCORE nearest others of the midpoints of the edges (i, j), then of i and of j
+    k, chunk = max(1, min(K_SCORE, len(V) - 2)), max(1, 2**22 // len(V))
+    mid, out = (V[i] + V[j]) / 2, []
+
+    for q, a, b in zip(mid.split(chunk), i.split(chunk), j.split(chunk)):
+        if V.shape[1] < 4:
+            # by column: exact, as map positions need it
+            d2 = sum((q[:, None, c] - V[None, :, c]) ** 2 for c in range(V.shape[1]))
+        else:
+            d2 = (q**2).sum(1)[:, None] + (V**2).sum(1) - 2 * q @ V.T
+
+        d2.scatter_(1, torch.stack([a, b], 1), math.inf)
+        out.append(d2.topk(k, largest=False).indices)
+
+    # each end's own list without the other end
+    for a, b in ((i, j), (j, i)):
+        near = idx[a, : k + 1]
+        order = (near == b[:, None]).byte().argsort(dim=1, stable=True)
+        out.append(near.gather(1, order)[:, :k])
+
+    return torch.cat(out)
+
+
+def midpoint_gap(V, i, j, idx):
+    # log distance from the midpoint of an edge to its nearest others, minus the same at the
+    # two ends
+    a, b = take(V, i), take(V, j)
+    q = torch.cat([(a + b) / 2, a, b])
+    d2 = torch.cat(
+        [
+            ((p[:, None] - take(V, near)) ** 2).sum(2).mean(1)
+            for p, near in zip(q.split(4096), idx.split(4096))
+        ]
+    )
+    # exact copies are at distance 0; the floor is relative, so it fits any unit
+    d2 = d2.clamp_min(1e-12 * d2.detach().mean() + 1e-30)
+    mid, a, b = d2.log().chunk(3)
+
+    return (mid - (a + b) / 2) / 2
+
+
 def geodesics(idx, dist, src, cells=2**24):
     # shortest paths over the kNN graph from every source to every point, by Bellman-Ford
     n, k = idx.shape
@@ -365,6 +424,7 @@ class Target:
         self.comp_size = torch.bincount(self.comp)
         self._init_geodesics(dist, idx)
         self._init_pools()
+        self._init_midpoints(idx)
         self._init_rank_table()
 
     def _init_geodesics(self, dist, idx):
@@ -488,6 +548,17 @@ class Target:
         self.regions = torch.cat(regions)
 
         return torch.cat(centre)
+
+    def _init_midpoints(self, idx):
+        # edges of the graph and how much emptier the data are at their midpoints
+        dev = self.X.device
+        i = torch.randint(0, self.n, (N_MID,), device=dev)
+        j = idx[i, torch.randint(0, min(15, idx.shape[1]), (N_MID,), device=dev)]
+        gap = [
+            midpoint_gap(self.X, a, b, midpoint_knn(self.X, idx, a, b))
+            for a, b in zip(i.split(4096), j.split(4096))
+        ]
+        self.mid = i, j, torch.cat(gap).clamp_min(0)
 
     def _init_rank_table(self):
         # the rank of any point among i's input neighbours, read from i's distances to
