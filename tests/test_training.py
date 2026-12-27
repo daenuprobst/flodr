@@ -13,7 +13,7 @@ from flodr.model import N_LEAD, Flow
 from flodr.scores import Target, map_knn, midpoint_knn, pair_dist, pair_sq, rank_loss
 from flodr.train import TrainConfig, Trainer
 
-from test_scores import scene
+from test_scores import blobs, scene
 
 GPU = pytest.mark.skipif(not torch.cuda.is_available(), reason="no GPU")
 
@@ -82,6 +82,19 @@ def test_density_term():
     count = np.log(np.bincount(i, minlength=400) + np.bincount(j, minlength=400))
     a, b = radii(X) - count, radii(y.detach().numpy()) - count
     assert np.corrcoef(a, b)[0, 1] > 0.9
+
+
+def test_mixed_rows():
+    # the network reads a point with another one's deviation added as it would that row of the input
+    X = torch.as_tensor(blobs(300, 12))
+    trainer = trainer_of(X)
+    of, by = torch.arange(50), torch.arange(100, 150)
+    near = trainer.target.idx[by, :10]
+    x = trainer.flow.axes.coords(X[of] + X[by] - X[near].mean(1)).float()
+    want = trainer.flow.plane(x), trainer.flow.features(x)
+
+    for got, v in zip(trainer.mixed(of, by), want):
+        torch.testing.assert_close(got, v, atol=1e-4, rtol=1e-4)
 
 
 def test_gap_loss():

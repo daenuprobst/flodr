@@ -116,6 +116,10 @@ class TrainConfig:
     tau: float = 0.1
     # weight of the neighbourhoods within random parts, which are wider, against 1 in total
     w_part: float = 0.35
+    # while drawing, a point with another one's deviation from its neighbours added has to
+    # stay in place: the weight, and the points per step
+    w_mix: float = 0.1
+    n_mix: int = 1024
     # least gain that counts in the weights of the scores
     min_gain: float = 0.003
     # densMAP's density term; trades neighbours for density preservation, so off by default
@@ -265,6 +269,7 @@ class Trainer:
         # more by the distance orders, the rest by the tightness
         self.log_range = max(1.0, math.log(n / 15))
         self.recall = torch.ones((), device=dev)
+        self.mix = torch.zeros(min(n, cfg.n_mix), dtype=torch.long, device=dev)
         self.overlap = heat_overlap(target.idx[:, :15], *edges[:2])
         self._init_groups()
 
@@ -324,14 +329,39 @@ class Trainer:
 
         return torch.nn.functional.normalize(r - r.mean(), dim=0)
 
-    def regress(self, at, T, weight, steps, lr0):
-        # fits the network to the positions T of the points at
+    def mixed(self, of, by):
+        # the points of, each with the deviation of one of by from its neighbours added: such
+        # a row does not exist and belongs where its point is. Its plane and features
+        near = self.target.idx[by, :K_SCORE]
+
+        return [v[of] + v[by] - v[near].mean(1) for v in (self.plane, self.feats)]
+
+    def regress(self, at, T, weight, steps, lr0, mix=False):
+        # fits the network to the positions T of the points at. mix: also to mixed rows, so
+        # that it generalises to new points
         goal, feats, opt = T - self.plane[at], self.feats[at], Muon(self.params)
         lr = torch.zeros((), device=self.dev)
-        rows = torch.arange(min(len(goal), N_REF), device=self.dev)
+        w_mix = torch.ones((), device=self.dev)
+        unit = torch.ones((), device=self.dev)
+
+        if mix:
+            unit.copy_(_median(self.radius) ** 2)
+
+        # the more real rows, the fewer mixed ones
+        n_mix = 0
+
+        if mix:
+            n_mix = round(N_REF / 2 * min(1.0, N_REF / len(goal)) ** 0.5)
+            n_mix = min(len(goal), n_mix)
+
+        rows = torch.arange(min(len(goal), N_REF - n_mix), device=self.dev)
+        of, by = (torch.arange(n_mix, device=self.dev) for _ in range(2))
 
         def before(t):
             lr.fill_(lr0 * _schedule(t / steps))
+            w_mix.fill_((1 - t / steps) ** 2 * n_mix / len(rows))
+            of.random_(len(goal))
+            by.random_(len(goal))
 
             if len(rows) < len(goal):
                 rows.random_(len(goal))
@@ -340,7 +370,15 @@ class Trainer:
 
         def body():
             miss = ((self.flow.offset(feats[rows]) - goal[rows]) ** 2).sum(1)
-            (weight[rows] * miss).mean().backward()
+            loss = (weight[rows] * miss).mean() / unit
+
+            if mix:
+                plane, f = self.mixed(of, by)
+                miss = ((plane + self.flow.offset(f) - T[of]) ** 2).sum(1)
+                # a mixed row far off may have nothing to do with any point
+                loss = loss + w_mix * torch.log1p(miss / unit).mean()
+
+            loss.backward()
             _step(opt, self.params, lr)
 
         _loop(steps, before, body, self.params, "flodr, positions")
@@ -442,6 +480,7 @@ class Trainer:
 
     def draw(self, t=0):
         torch.randint(0, len(self.target.pairs[0]) - N_PAIRS, (1,), out=self.pool_at)
+        torch.randint(0, self.n, (len(self.mix),), out=self.mix)
 
         # each mutual edge is held against a random end of its group, or its own where that
         # is its beginning
@@ -494,9 +533,24 @@ class Trainer:
 
         return ((1 + v**2).sqrt() - 1).mean()
 
+    def forward(self):
+        # the network's map, and in the same pass where it puts the mixed rows
+        rows = zip((self.plane, self.feats), self.mixed(self.mix, self.mix.roll(1)))
+        plane, feats = (torch.cat(v) for v in rows)
+
+        return (plane + self.flow.offset(feats)).split([self.n, len(self.mix)])
+
+    def mix_loss(self, Y, Y_mix):
+        # against the distances to the points' neighbours, so that shrinking does not help
+        i = self.mix
+        near = pair_sq(Y, i[:, None], self.target.idx[i, :K_SCORE])
+        unit = torch.log(near + 1e-12).mean().exp()
+
+        return torch.log1p(((Y_mix - take(Y, i)) ** 2).sum(1) / unit).mean()
+
     def step(self, scoring):
         cfg = self.cfg
-        Y = self.plane + self.flow.offset(self.feats)
+        Y, Y_mix = self.forward()
         self.Y.copy_(Y.detach() + self.offset)
         # the losses act on the map with the offsets, in units of the kernel
         at, fade = (self.zoom * self.Y).requires_grad_(), 1 - self.blend
@@ -527,7 +581,8 @@ class Trainer:
             )
         )
 
-        Y.backward(G)
+        l_mix = cfg.w_mix * fade * self.mix_loss(Y, Y_mix)
+        torch.autograd.backward([Y, l_mix], [G, None])
         _step(self.opt, self.params, self.lr)
         self.move(G)
 
@@ -654,8 +709,8 @@ class Trainer:
         return mode
 
     def fit_positions(self):
-        # the network learns where the points ended up. More points take more steps, and
-        # more units to hold their positions
+        # the network learns where the points ended up, and where new ones belong. More
+        # points take more steps, and more units to hold their positions
         cfg, T = self.cfg, self.Y.clone()
         hid = round(cfg.hid * max(1.0, self.n / (2 * N_REF)) ** 0.5)
         steps = round(cfg.fit_iters * max(1.0, self.n / N_REF) ** 0.5)
@@ -683,7 +738,7 @@ class Trainer:
 
             held = [p.detach().clone() for p in params]
             n_steps = cfg.fit_iters if r else steps
-            self.regress(slice(None), T, weight, n_steps, cfg.fit_lr / 4**r)
+            self.regress(slice(None), T, weight, n_steps, cfg.fit_lr / 4**r, mix=True)
             now = missed()
 
             if now < miss:
