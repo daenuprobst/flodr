@@ -290,15 +290,51 @@ class FloDR(ClassNamePrefixFeaturesOutMixin, TransformerMixin, BaseEstimator):
     # itself puts it there. tol is a share of the spacing of neighbouring fitted points;
     # n_neighbors is accepted for older code
     def decode(self, Y, n_neighbors=15, tol=1e-3, max_steps=20):
+        def zero(flow, y):
+            return y.new_zeros(len(y), flow.d - flow.k)
+
+        return self._decode_from(zero, Y, max_steps, tol)
+
+    def _decode_from(self, start, Y, *args):
+        # from the residuals start(flow, y)
         Y, flow = self._check_map(Y), self._single()
 
         def solve(y):
             y = y.float()
-            r0 = y.new_zeros(len(y), flow.d - flow.k)
 
-            return torch.cat([y, flow.solve_residual(y, r0, max_steps, tol)], 1)
+            return torch.cat([y, flow.solve_residual(y, start(flow, y), *args)], 1)
 
         return self.inverse_latent(self._run(solve, Y))
+
+    # n_draws inputs per position, (n_draws, positions, columns): draws from the density of
+    # its fibre, moved onto it like decode
+    def sample(self, Y, n_draws=1, seed=0):
+        Y, gen = self._check_map(Y), torch.Generator(device=self._device)
+        gen.manual_seed(seed)
+
+        def draw(flow, y):
+            return flow.sample_residual(y, gen)
+
+        X = self._decode_from(draw, np.tile(Y, (n_draws, 1)))
+
+        return X.reshape(n_draws, len(Y), -1)
+
+    # the directions in which the inputs at a position differ, as steps of one standard
+    # deviation, widest first: (positions, directions, columns)
+    def fibre_axes(self, Y):
+        Y, flow = self._check_map(Y), self.flow_
+
+        def directions(y):
+            log_sd, M = flow.covariance(flow.decode(y))
+            steps = M * torch.exp(log_sd[:, None, : flow.n_lead])
+            steps = torch.nn.functional.pad(steps, (0, flow.d - flow.n_lead))
+            steps = flow.axes.raw(steps.flatten(0, 1)) - flow.axes.mean
+            steps = steps.view(len(y), M.shape[1], -1)
+            _, S, Vh = torch.linalg.svd(steps, full_matrices=False)
+
+            return (S[..., None] * Vh).float()
+
+        return self._run(directions, Y, 1024)
 
     # log p(x) in whitened coordinates
     @available_if(_has_density)

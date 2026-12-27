@@ -168,6 +168,24 @@ def test_decode_of_unseen_points():
     assert miss(m.decode(m.transform(X_new))) < limit
 
 
+def test_sample_and_fibre_axes(fitted):
+    m, X, _ = fitted
+    Y = m.embedding_[:30]
+    S, axes = m.sample(Y, 5), m.fibre_axes(Y)
+    assert S.shape == (5, 30, X.shape[1]) and np.isfinite(S).all()
+    np.testing.assert_array_equal(S, m.sample(Y, 5))
+
+    # orthogonal directions, the widest first
+    G = axes @ axes.transpose(0, 2, 1)
+    size = np.sqrt(G.diagonal(axis1=1, axis2=2))
+    assert axes.shape[::2] == (30, X.shape[1]) and (np.diff(size) <= 1e-6).all()
+    np.testing.assert_allclose(G - np.eye(G.shape[1]) * G, 0, atol=1e-4 * G.max())
+
+    if X.shape[1] >= 30:
+        # every draw re-embeds at its position
+        np.testing.assert_allclose(m.transform(S[0]), Y, atol=1e-4)
+
+
 def test_density(fitted):
     m, X, _ = fitted
     s = m.score_samples(X[:50])
@@ -445,7 +463,7 @@ for a, b in zip((Y, m.transform(X), back, m.score_samples(X)), out):
 # where the density has several peaks, rounding decides on which one the search ends
 near = np.abs(m.decode(Y[:50]) - out[-1]).max(1) < 0.01 * X.std()
 assert near.mean() >= 0.8
-m.transform_opt(X[:5], steps=2)
+m.sample(Y[:5], 2), m.fibre_axes(Y[:5]), m.transform_opt(X[:5], steps=2)
 m.faithful_scale(X[:20]), m.coverage_certificate(X, 9), m.energy_certificate(X, 9)
 conformal_bands(m, X[:100], Y[:5], n_draws=16)
 # pickled here, it still goes back to a GPU
