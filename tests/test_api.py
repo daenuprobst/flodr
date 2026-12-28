@@ -7,6 +7,8 @@ import pickle
 import subprocess
 import sys
 
+import matplotlib
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import pytest
@@ -18,7 +20,7 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
 import flodr.train as ft
-from flodr import FloDR, fuzzy_knn_graph, raw_recipe, train_flodr
+from flodr import FloDR, fuzzy_knn_graph, raw_recipe, train_flodr, viz
 
 N, ITERS = 500, 40
 GPU = pytest.mark.skipif(not torch.cuda.is_available(), reason="no GPU")
@@ -488,3 +490,15 @@ def test_modules_come_with_the_package():
     # the documentation calls flodr.conformal.sample_fibre after a plain import
     names = ("audit", "conformal", "data", "fidelity", "heat", "viz")
     run_python(f"import flodr; [getattr(flodr, m) for m in {names}]")
+
+
+@pytest.mark.filterwarnings("ignore")
+def test_landscape(fitted):
+    # rows unlike the fitted ones stand in the sky
+    m, X, lab = fitted
+    matplotlib.use("Agg")
+    noise = np.random.default_rng(1).normal(size=(20, X.shape[1]))
+    new = {"strangers": (20 * noise).astype(np.float32)}
+    fig = viz.landscape(m, X, new=new, groups=lab)
+    assert any("20 of 20 strangers" in t.get_text() for t in fig.axes[0].texts)
+    plt.close(fig)

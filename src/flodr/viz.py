@@ -3,6 +3,7 @@ import numpy as np
 from matplotlib.colors import to_rgb
 
 from .audit import plot_audit
+from .landscape import landscape
 
 RC = {
     "font.size": 11,
@@ -24,6 +25,7 @@ __all__ = [
     "plot_paths",
     "plot_band",
     "plot_audit",
+    "landscape",
     "save",
 ]
 
