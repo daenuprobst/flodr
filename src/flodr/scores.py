@@ -174,6 +174,22 @@ class PairBlocks:
 
         return [v.flatten()[self.back] for v in out]
 
+    def midpoint_knn(self, Y, i, j):
+        # like the function of this name, but among the points of the blocks nearest to each
+        # position; Y is the map that was partitioned
+        refs = self.g[self.order[:, : self.near]].flatten(1) % self.n
+        lo, hi = Y[self.rows].aminmax(dim=1)
+        at, out = torch.cat([(Y[i] + Y[j]) / 2, Y[i], Y[j]]), []
+
+        for q, a, b in zip(*(v.split(2**12) for v in (at, i.repeat(3), j.repeat(3)))):
+            apart = (lo - q[:, None]).clamp_min(0) + (q[:, None] - hi).clamp_min(0)
+            near = refs[apart.norm(dim=2).argmin(1)]
+            d2 = sum((q[:, None, c] - Y[:, c][near]) ** 2 for c in range(Y.shape[1]))
+            d2.masked_fill_((near == a[:, None]) | (near == b[:, None]), math.inf)
+            out.append(near.gather(1, d2.topk(K_SCORE, largest=False).indices))
+
+        return torch.cat(out)
+
 
 def map_knn(Y, k, block=256, wide=2048):
     # the k nearest others of every point of a map, exact. On the GPU a block of neighbours
@@ -282,6 +298,22 @@ def midpoint_gap(V, i, j, idx):
     mid, a, b = d2.log().chunk(3)
 
     return (mid - (a + b) / 2) / 2
+
+
+def neighbour_gap(X, idx, i, j):
+    # the midpoint_gap of the input at the edges (i, j), its nearest others taken from the
+    # neighbours of both ends
+    near = torch.cat([idx[i], idx[j]], 1)
+    twice = (idx[j][:, :, None] == idx[i][:, None]).any(2)
+    skip = torch.cat([torch.zeros_like(twice), twice], 1)
+    skip = skip | (near == i[:, None]) | (near == j[:, None])
+    out = []
+
+    for q in ((X[i] + X[j]) / 2, X[i], X[j]):
+        d2 = ((q[:, None] - X[near]) ** 2).sum(2).masked_fill_(skip, math.inf)
+        out.append(near.gather(1, d2.topk(K_SCORE, largest=False).indices))
+
+    return midpoint_gap(X, i, j, torch.cat(out)).clamp_min(0)
 
 
 def geodesics(idx, dist, src, cells=2**24):

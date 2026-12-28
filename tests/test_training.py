@@ -1,11 +1,14 @@
 # The terms of the training on small scenes, each by what a step against its gradient does to a map,
 # and the density, on data whose law is known.
 
+import pickle
+
 import numpy as np
 import pytest
 import torch
 from scipy.stats import kstest, spearmanr
 
+import flodr.scores as fs
 import flodr.train as ft
 from flodr import FloDR
 from flodr.data import Axes, fuzzy_graph, knn_query
@@ -13,7 +16,7 @@ from flodr.model import N_LEAD, Flow
 from flodr.scores import Target, map_knn, midpoint_knn, pair_dist, pair_sq, rank_loss
 from flodr.train import TrainConfig, Trainer
 
-from test_scores import blobs, scene
+from test_scores import blobs, recall, scene
 
 GPU = pytest.mark.skipif(not torch.cuda.is_available(), reason="no GPU")
 
@@ -185,6 +188,54 @@ def test_tightness_opens_no_false_gap():
         pull.append(float(g[right, 0].sum()))
 
     assert pull[0] < 0 < min(pull[1:])
+
+
+def test_tiles_add_detail(monkeypatch):
+    # the plane of the leading axes keeps few neighbours of blobs in 12 dimensions. A fifth of the
+    # points holds it, and four tiles add what all points need
+    monkeypatch.setattr(fs, "PART", 100)
+    monkeypatch.setattr(ft, "N_REF", 200)
+    X, part = torch.as_tensor(blobs(1500, 12)), torch.arange(0, 1500, 5)
+    trainer = trainer_of(X[part], hid=64, draw_iters=200)
+    trainer.init_layout()
+    flow = trainer.flow
+    x = flow.axes.coords(X).float()
+
+    def kept():
+        with torch.no_grad():
+            return recall(X.numpy(), flow.encode(flow.split(x)[0]).numpy())
+
+    before = kept()
+    trainer.add_tiles(x, part, *knn_query(X, 15))
+    assert len(flow.tiles) == 4 and kept() > 1.5 * before
+
+
+def test_tiles_of_copies(monkeypatch):
+    # more copies of one row than two tiles hold stay together in one, and others are empty
+    monkeypatch.setattr(fs, "PART", 100)
+    monkeypatch.setattr(ft, "N_REF", 50)
+    monkeypatch.setattr(ft, "N_FULL", 500)
+    X = blobs(800, 12)
+    X[:450] = X[0]
+    m = FloDR(verbose=False, max_iter=60, device="cpu").fit(X)
+    assert len(m.flow_.tiles) == 8 and m.flow_.cuts.isinf().any()
+    assert np.isfinite(m.embedding_).all() and m.roundtrip_ < 1e-5
+    assert np.ptp(m.embedding_[:450], axis=0).max() < 1e-5
+
+
+def test_fit_of_more_than_n_full_points(monkeypatch):
+    # so many points are always more than one block holds
+    monkeypatch.setattr(ft, "N_FULL", 250)
+    monkeypatch.setattr(ft, "N_REF", 50)
+    monkeypatch.setattr(fs, "PART", 100)
+    X = blobs(300, 12)
+    m = FloDR(verbose=False, max_iter=60, device="cpu").fit(X)
+    assert m.embedding_.shape == (300, 2) and m.knn_idx_.shape == (300, 15)
+    assert len(m.flow_.tiles) == 4 and m.roundtrip_ < 1e-5
+    # a pickle holds the tiles, and new points go through them
+    X_new = blobs(20, 12, seed=1)
+    m2 = pickle.loads(pickle.dumps(m))
+    np.testing.assert_array_equal(m2.transform(X_new), m.transform(X_new))
 
 
 def density_of(X, n):

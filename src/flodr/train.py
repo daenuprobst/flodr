@@ -1,21 +1,26 @@
+import copy
 import math
 import warnings
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 
 import numpy as np
 import torch
+from torch.utils.checkpoint import checkpoint
 from tqdm.auto import tqdm
 
 from .data import Axes, fuzzy_graph, knn_query
 from .device import StepGraphs, default_device, reproducible
 from .heat import heat_coordinates, heat_rotation, hinge_rotation
-from .model import BASE_WIDTH, N_LEAD, Flow
+from .model import BASE_WIDTH, CHUNK, N_LEAD, Flow
 from .scores import (
     K_SCORE,
+    N_MID,
     N_PAIRS,
     OCTAVES,
     PART,
     Neighbourhoods,
+    PairBlocks,
     Target,
     components,
     heat_overlap,
@@ -25,6 +30,7 @@ from .scores import (
     map_knn,
     midpoint_gap,
     midpoint_knn,
+    neighbour_gap,
     pair_dist,
     pair_sq,
     procrustes,
@@ -33,8 +39,9 @@ from .scores import (
     take,
 )
 
-# the step counts hold up to N_REF points, which is also the most a regression step takes
-N_REF = 12_800
+# the step counts hold up to N_REF points, which is also the most a regression step takes;
+# of more than N_FULL points a random part draws the map, half as many
+N_REF, N_FULL = 12_800, 200_000
 
 
 def _ns5(G):
@@ -143,6 +150,7 @@ def raw_recipe(seed=0, threads=None, iters=None, n=0, **overrides):
     # n: number of points. iters: total of draw_iters and score_iters; all phases scale with
     # it, and fewer steps are longer ones, up to twice
     cfg = TrainConfig(seed=seed, threads=threads, **overrides)
+    n = n if n <= N_FULL else N_FULL // 2
     grow = max(1.0, n / N_REF) ** 0.5
     cfg.draw_iters = round(cfg.draw_iters * grow)
 
@@ -236,7 +244,7 @@ class Trainer:
         self.v = torch.zeros((n, 1), device=dev)
         self.radius = torch.zeros(n, device=dev)
         self.pace = torch.zeros((), device=dev)
-        flow.init_scales(self.feats, target.idx[:, -1])
+        flow.init_scales(self.feats, self.feats[target.idx[:, -1]])
 
         # large data are scored as a whole and in random parts
         parts = round(n / PART)
@@ -598,7 +606,7 @@ class Trainer:
     @torch.no_grad()
     def evaluate(self, which):
         # new points for some views, their neighbours on the current map and the errors there
-        self.Y.copy_(self.plane + self.flow.offset(self.feats) + self.offset)
+        self.Y.copy_(self.flow.place(self.plane, self.feats) + self.offset)
 
         for c in which:
             self.views[c].resample()
@@ -708,11 +716,108 @@ class Trainer:
 
         return mode
 
+    def add_tiles(self, x, part, dist, idx, verbose=False):
+        # adds the detail of all points x to the network, of which this trainer has drawn the
+        # random part. One network cannot hold it, its weights would have to grow with the
+        # number of points. So the map is cut into tiles of about as many points as the usual
+        # width holds, with a network each, and these go through the second half of a drawing
+        # with all points on one map
+        cfg, flow, dev, n = self.cfg, self.flow.requires_grad_(False), self.dev, len(x)
+        n_tiles = 2 ** round(math.log2(n / (2 * N_REF)))
+        i, j, w = fuzzy_graph(dist, idx)
+        full = copy.copy(self)
+        full.n, full.zoom = n, self.zoom.clone()
+        full.edges, full.overlap = (i, j, w / w.sum()), heat_overlap(idx, i, j)
+        ids, blocks = torch.arange(n, device=dev), PairBlocks(n, dev, drawn=4)
+        full.target = SimpleNamespace(idx=idx, ids=ids, blocks=blocks)
+        batches = []
+
+        with torch.no_grad():
+            b = flow.split(x)[0]
+            full.plane, full.feats = flow.plane(b), flow.features(b)
+            full.Y = start = flow.place(full.plane, full.feats)
+            full.rescale(1)
+            flow.cut(start, n_tiles, K_SCORE * cfg.knn_scale / full.zoom)
+            hid = round(cfg.hid * max(1.0, n / n_tiles / (2 * N_REF)) ** 0.5)
+
+            for share in flow.shares(start).unbind(1):
+                at = share.nonzero()[:, 0]
+                tile = Flow(flow.axes, cfg.k, hid, cfg.depth).to(dev)
+                # the network of the whole map says what lies at a position
+                del tile.dec_in, tile.dec_mean, tile.dec_cov
+                flow.tiles.append(tile)
+                batches += [(tile, v, share[v, None]) for v in at.split(CHUNK)]
+
+                if len(at) > 1:
+                    tile.init_scales(full.feats[at], full.feats[idx[at, -1]])
+
+        rows, share = (torch.cat([v[c] for v in batches]) for c in (1, 2))
+        params = list(flow.tiles.parameters())
+        opt, kw = Muon(params), dict(use_reentrant=False, preserve_rng_state=False)
+        # as many as a whole drawing of one tile's points takes, whose first half the part
+        # has done
+        steps = max(1, round(cfg.draw_iters * (n / n_tiles / self.n) ** 0.5))
+
+        def answer(tile, at):
+            return tile.offset(full.feats[at])
+
+        for t in tqdm(
+            range(steps),
+            f"flodr n={n}",
+            leave=False,
+            disable=None if verbose else True,
+        ):
+            q = (1 + t / steps) / 2
+
+            # half precision does for the detail. The gradient has to be that of the map as
+            # it is now: with one that is a step old the networks learn far less
+            with torch.autocast(dev.type, torch.bfloat16, enabled=dev.type == "cuda"):
+                detail = torch.cat(
+                    [checkpoint(answer, tile, at, **kw) for tile, at, _ in batches]
+                )
+                Y = start.index_add(0, rows, share * detail.float())
+
+            full.Y = Y.detach()
+
+            if t % 10 == 0:
+                full.rescale(min(1, q / cfg.anneal_frac))
+                blocks.partition(full.Y)
+                i = torch.randint(0, n, (2 * N_MID,), device=dev)
+                j = idx[i, torch.randint(0, idx.shape[1], (2 * N_MID,), device=dev)]
+                gap = [
+                    neighbour_gap(full.feats, idx, a, b)
+                    for a, b in zip(i.split(2**14), j.split(2**14))
+                ]
+                full.target.mid = i, j, torch.cat(gap)
+                full.mid, full.mid_idx = slice(None), blocks.midpoint_knn(full.Y, i, j)
+
+            blocks.resample()
+            self.draw(t)
+            full.mix = part[self.mix]
+            Y_mix = flow.place(*full.mixed(full.mix, full.mix.roll(1)))
+            at = (full.zoom * full.Y).requires_grad_()
+            drawn = at[part]
+            hold = cfg.w * self.global_loss(drawn)[0]
+            hold = hold + 0.55 * (1 - self.recall) * self.tightness(drawn)
+            loss = math.log(n / 15) * self.recall * hold + full.gap_loss(at)
+            G = map_grad(at, full.target, (), (), full.infonce)
+            G = full.zoom * (G + torch.autograd.grad(loss, at)[0])
+            l_mix = cfg.w_mix * full.mix_loss(Y, Y_mix)
+            torch.autograd.backward([Y, l_mix], [G, None])
+            fall = (1 + math.cos(math.pi * (q - 0.3) / 0.7)) / 2
+            self.lr.fill_(cfg.draw_lr * fall)
+            _step(opt, params, self.lr)
+
+            for p in params:
+                p.grad = None
+
+        _warn_skipped(opt, steps)
+
     def fit_positions(self):
         # the network learns where the points ended up, and where new ones belong. More
         # points take more steps, and more units to hold their positions
         cfg, T = self.cfg, self.Y.clone()
-        hid = round(cfg.hid * max(1.0, self.n / (2 * N_REF)) ** 0.5)
+        hid = round(cfg.hid * max(1.0, min(self.n, N_FULL) / (2 * N_REF)) ** 0.5)
         steps = round(cfg.fit_iters * max(1.0, self.n / N_REF) ** 0.5)
 
         if hid > cfg.hid:
@@ -867,9 +972,15 @@ def train(X, cfg, verbose=False, edges=None):
     # UMAP's graph. Returns the flow, the scores, how the steps ran and the 15 nearest
     # neighbours, distances first
     torch.manual_seed(cfg.seed)
+    # above N_FULL points a random part draws the map, then all others join it
+    X_all, part = X, None
+
+    if len(X) > N_FULL and not edges:
+        part = torch.randperm(len(X), device=X.device)[: N_FULL // 2]
+
     # fewer rows at a time where they are wide
     chunks = X.split(max(1, min(2**12, 2**25 // X.shape[1])))
-    X = X.to(cfg.device)
+    X = (X if part is None else X[part]).to(cfg.device)
     n, tf32 = len(X), torch.backends.cuda.matmul.allow_tf32
     dist, idx = knn_query(X, min(30, n - 1))
     knn = dist[:, :15], idx[:, :15]
@@ -890,12 +1001,13 @@ def train(X, cfg, verbose=False, edges=None):
     start = {"heat": heat, "hinge": hinge}.get(cfg.axes)
     axes = Axes(X, cfg.k, N_LEAD, floor, cfg.pad, start)
     flow = Flow(axes, cfg.k, cfg.hid, cfg.depth).to(X.device)
+    n_lead = max(N_LEAD, cfg.k)
 
     def coords(m=None):
         return torch.cat([axes.coords(v.to(cfg.device))[:, :m].float() for v in chunks])
 
     # the map needs no more of a point than the encoder reads
-    x = coords(max(N_LEAD, cfg.k))
+    x = coords(n_lead) if part is None else coords(n_lead)[part]
     lead = axes.units(x[:, : min(N_LEAD, X.shape[1])])
     target = Target(X, dist.float(), idx, lead)
     i, j, w = edges or fuzzy_graph(*knn)
@@ -907,7 +1019,14 @@ def train(X, cfg, verbose=False, edges=None):
         # the trainer keeps what it needs of them
         X = x = lead = target = None
         mode = trainer.run(verbose)
-        flow, scores = trainer.fit_positions(), trainer.scores()
+
+        if part is None:
+            flow = trainer.flow = trainer.fit_positions()
+        else:
+            knn = knn_query(X_all.to(cfg.device), 15)
+            trainer.add_tiles(coords(n_lead), part.to(cfg.device), *knn, verbose)
+
+        scores = trainer.scores()
         del trainer
         x = coords()
 

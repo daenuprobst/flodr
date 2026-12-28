@@ -163,3 +163,34 @@ def test_solve_residual(flow):
         single = f.float().solve_residual(y.float(), zero.float())
         differ = (single - r).norm(dim=1) > 0.01 * r.norm(dim=1)
         assert differ.double().mean() < 0.05
+
+
+def test_tiles():
+    # four tiles that each add something else: all of it in the middle of one, half of both on a
+    # cut, and no jump in between
+    torch.manual_seed(0)
+    kw = dict(dtype=torch.float64)
+    X = torch.randn(400, 40, **kw)
+    axes = Axes(X, 2, N_LEAD)
+    f, x, add = Flow(axes, 2, hid=16).double(), axes.coords(X), 10.0 ** torch.arange(4)
+    b = f.split(x)[0]
+    y = f.encode(b)
+    f.sides, f.cuts = torch.tensor([0, 1, 1]), torch.tensor([0, 0.5, -0.5], **kw)
+    f.strip = torch.tensor(0.4, **kw)
+
+    for v in add:
+        tile = Flow(axes, 2, hid=16).double()
+        torch.nn.init.constant_(tile.enc_out.bias, v)
+        f.tiles.append(tile)
+
+    w = f.shares(y)
+    torch.testing.assert_close(w.sum(1), torch.ones(400, **kw))
+    torch.testing.assert_close(f.encode(b) - y, (w @ add.to(w))[:, None].expand(-1, 2))
+    at = [[-1, 0], [-1, 1], [1, -1], [1, 0], [0, 2], [-1, 0.6]]
+    want = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]
+    want += [[0, 0.5, 0, 0.5], [0.25, 0.75, 0, 0]]
+    torch.testing.assert_close(
+        f.shares(torch.tensor(at, **kw)), torch.tensor(want, **kw)
+    )
+    # and the network is as exact a bijection as before
+    torch.testing.assert_close(f.inverse(f(x)), x)

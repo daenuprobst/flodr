@@ -48,18 +48,25 @@ class Flow(torch.nn.Module):
         # log sds and covariance factor of the leading coordinates, one log sd for the rest
         self.cov_parts = [self.n_lead, RANK * self.n_lead, 1]
         self.dec_cov = torch.nn.Linear(hid, sum(self.cov_parts))
+        # very large data have a tile for each part of the map, a network that adds the
+        # detail there. The map is cut in two, each half in two and so on: across which
+        # axis, where, and how wide the strip along a cut is that the tiles share
+        self.tiles = torch.nn.ModuleList()
+        self.register_buffer("sides", torch.zeros(0, dtype=torch.long))
+        self.register_buffer("cuts", torch.zeros(0))
+        self.register_buffer("strip", torch.tensor(1.0))
 
         # zero head: the map starts as the plane of the first k coordinates
         for p in self.enc_out.parameters():
             torch.nn.init.zeros_(p)
 
     @torch.no_grad()
-    def init_scales(self, feats, far_nn):
+    def init_scales(self, feats, far):
         # the first layer spans the scales from the spread of the data down to the distance
-        # to far_nn, a point at the edge of each neighbourhood, and every unit is centred
-        # on a point
+        # to far, a point at the edge of each neighbourhood, and every unit is centred on a
+        # point
         w, b = self.enc_in.weight, self.enc_in.bias
-        near = (feats - feats[far_nn]).norm(dim=1)
+        near = (feats - far).norm(dim=1)
         ratio = torch.ones((), device=feats.device)
 
         if near.any():
@@ -73,7 +80,7 @@ class Flow(torch.nn.Module):
     def widened(self, hid, feats, far_nn):
         # the same function with more hidden units, which nothing reads at first
         flow = Flow(self.axes, self.k, hid, len(self.trunk) + 1).to(feats.device)
-        flow.init_scales(feats, far_nn)
+        flow.init_scales(feats, feats[far_nn])
         layers = (self.enc_in, *self.trunk, self.enc_out)
 
         for new, old in zip((flow.enc_in, *flow.trunk, flow.enc_out), layers):
@@ -83,6 +90,36 @@ class Flow(torch.nn.Module):
             new.bias[:n_out] = old.bias
 
         return flow
+
+    def cut(self, y, n_tiles, strip):
+        # median cuts of the map y across its longer side into n_tiles of as many points
+        parts, sides, cuts = [y], [], []
+
+        while len(parts) < 2 * n_tiles - 1:
+            v = parts[len(cuts)]
+            side = (v.amax(0) - v.amin(0)).argmax()
+            cut = v[:, side].median()
+            over = v[:, side] > cut
+            # exact copies stay together, and nothing lies beyond a cut through them
+            some = bool(over.any())
+            sides.append(side)
+            cuts.append(cut if some else cut + math.inf)
+            parts += [v[~over], v[over] if some else v]
+
+        self.sides, self.cuts, self.strip = torch.stack(sides), torch.stack(cuts), strip
+
+    def shares(self, y):
+        # the share of each tile at the positions y: all in its middle, and across the strip
+        # along a cut one gives way to the other. They add up to 1, so nothing jumps there
+        w = torch.ones_like(y[:, :1])
+
+        while w.shape[1] <= len(self.cuts):
+            at = slice(w.shape[1] - 1, 2 * w.shape[1] - 1)
+            over = (y[:, self.sides[at]] - self.cuts[at]) / self.strip + 0.5
+            over = over.clamp(0, 1)
+            w = torch.stack([w * (1 - over), w * over], 2).flatten(1)
+
+        return w
 
     def _hidden(self, h):
         out = [torch.tanh_(h)]
@@ -115,8 +152,18 @@ class Flow(torch.nn.Module):
             [checkpoint(self._offset, v, **kw) for v in feats.split(CHUNK)]
         )
 
+    def place(self, plane, feats):
+        # the network says where, and the tiles there add the detail
+        y = plane + self.offset(feats)
+
+        for tile, share in zip(self.tiles, self.shares(y).unbind(1)):
+            at = share.nonzero()[:, 0]
+            y = y.index_add(0, at, share[at, None] * tile.offset(feats[at]))
+
+        return y
+
     def encode(self, b):
-        return self.plane(b) + self.offset(self.features(b))
+        return self.place(self.plane(b), self.features(b))
 
     def _dec_hidden(self, y):
         return self._hidden(self.dec_in((y - self.map_mean) / self.map_sd))

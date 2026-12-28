@@ -137,6 +137,21 @@ def test_midpoint_gap(dim):
     torch.testing.assert_close(got.double(), want / 2, rtol=1e-4, atol=1e-4)
 
 
+def test_gaps_among_blocks(monkeypatch):
+    # the search in the blocks of a large map finds what the one among all points does, and the
+    # neighbours of both ends are enough in the input
+    monkeypatch.setattr(fs, "PART", 100)
+    X = torch.as_tensor(blobs(2000, 3))
+    Y, idx, blocks = X[:, :2], knn_query(X, 15)[1], PairBlocks(2000, X.device)
+    i, j = torch.arange(500), idx[:500, 7]
+    blocks.partition(Y)
+    got = fs.midpoint_gap(Y, i, j, blocks.midpoint_knn(Y, i, j))
+    want = fs.midpoint_gap(Y, i, j, fs.midpoint_knn(Y, fs.map_knn(Y, 12), i, j))
+    assert (got - want).abs().mean() < 0.01
+    want = fs.midpoint_gap(X, i, j, fs.midpoint_knn(X, idx, i, j)).clamp_min(0)
+    assert (fs.neighbour_gap(X, idx, i, j) - want).abs().mean() < 0.02
+
+
 def test_geodesics():
     X = torch.as_tensor(np.random.default_rng(0).normal(size=(300, 4)))
     dist, idx = knn_query(X.float(), 5)
