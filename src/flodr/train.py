@@ -1076,8 +1076,8 @@ def train_flodr(
         with torch.no_grad():
             Z = flow(flow.axes.coords(X))
             Y = Z[:, : cfg.k]
-            zero = torch.nn.functional.pad(Y, (0, flow.d - cfg.k))
-            back, mean = (flow.axes.raw(flow.inverse(v)) - X for v in (Z, zero))
+            both = flow.inverse(Z), flow.centre(Y)
+            back, mean = (flow.axes.raw(v) - X for v in both)
             size = (X - X.mean(0)).norm(dim=1).mean()
             recon = {cfg.k: float(mean.norm(dim=1).mean() / size)}
             out = (Y.float().cpu().numpy(), float(back.abs().max()), recon)

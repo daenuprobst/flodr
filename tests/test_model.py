@@ -122,9 +122,10 @@ def test_widened_network_is_the_same_map(flow):
 
 
 def test_solve_residual(flow):
-    # through a linear encoder the solution is the normal's conditional mean given the position
+    # through a linear encoder the solution is the normal's conditional mean given the position,
+    # of which c explains a tenth of a gap
     f, X = flow
-    d = f.d - f.k
+    d, noise = f.d - f.k, (0.1 * f.gap) ** 2 * torch.eye(f.k)
     A = torch.randn(f.k, d, dtype=torch.float64)
     f.encode = lambda b: b @ A.T + 0.3
     y = torch.randn(6, f.k, dtype=torch.float64)
@@ -133,13 +134,13 @@ def test_solve_residual(flow):
     zero = torch.zeros(6, d, dtype=torch.float64)
 
     for r0 in (zero, f.sample_residual(y, torch.Generator().manual_seed(0))):
-        r = f.solve_residual(y, r0, 3, 1e-9)
+        r = f.solve_residual(y, r0, tol=1e-12)
         assert r.isfinite().all()
 
         # with fewer coordinates than map dimensions no residual reaches the position
         if d >= f.k:
             miss = y - f.encode(m + r0)
-            want = torch.linalg.solve(A @ C @ A.T, miss) @ A
+            want = torch.linalg.solve(A @ C @ A.T + noise, miss) @ A
             want = r0 + (want[:, None] @ C)[:, 0]
             torch.testing.assert_close(r, want, rtol=1e-6, atol=1e-8)
 

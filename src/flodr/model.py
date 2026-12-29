@@ -218,6 +218,13 @@ class Flow(torch.nn.Module):
 
         return torch.cat([b, self.unbend(y - self.encode(b))], 1)
 
+    def centre(self, y):
+        # the mean of what lies at y, which the encoder itself may put elsewhere. c is 0, as it
+        # would only make up for that, far from what the input has there
+        b = self.mean(self.decode(y.to(self.gap.dtype)))
+
+        return torch.nn.functional.pad(b, (0, self.k))
+
     def covariance(self, law, n=None):
         # S (I + M'M) S up to the point's own scale: the log sds in S, of the first n
         # coordinates or all, and the low-rank factor M
@@ -271,44 +278,57 @@ class Flow(torch.nn.Module):
 
         return r * torch.exp(log_sd + self.log_scales[i][:, None])
 
-    def solve_residual(self, y, r0, steps=20, tol=1e-3):
-        # the residuals nearest to r0, in the metric of the law, whose points the encoder
-        # itself puts at y; from zero the most likely points there. Gauss-Newton steps, cut
-        # to a quarter while they do not improve, as rounding would otherwise decide where
-        # some of them end; c takes up what is still missing. tol is in gaps
-        law = self.decode(y)
-        mean, (log_sd, M) = self.mean(law), self.covariance(law)
-        n_rest = self.d - self.k - self.n_lead
-        r = best = r0
-        step = torch.zeros_like(r0)
-        least = torch.full_like(mean[:, 0], math.inf)
+    def solve_residual(self, y, r0, steps=50, tol=1e-3):
+        # the most likely points at y: r close to r0, in the metric of the law, and c small,
+        # which takes up what the encoder misses y by. The encoder is rough where no points
+        # lie, so each Levenberg-Marquardt step tries several dampings and takes the best. A
+        # row rests once a step lowers its cost by less than the share tol
+        law, best = self.decode(y), r0.clone()
+        at = torch.arange(len(y), device=y.device)
+        eye = torch.eye(self.k, dtype=y.dtype, device=y.device)
+        pad = (0, self.d - self.k - self.n_lead)
 
-        for _ in range(steps + 1):
+        for _ in range(steps):
+            goal, start, r, rows = y[at], r0[at], best[at], [v[at] for v in law]
+            mean, (log_sd, M) = self.mean(rows), self.covariance(rows)
+            sd = torch.exp(log_sd)[:, None]
+
+            def cost(miss, r):
+                q = self.mahalanobis(rows, r - start)[0]
+
+                return (self.unbend(miss) ** 2).sum(1) + q
+
             with torch.enable_grad():
                 b = (mean + r).requires_grad_()
                 out = self.encode(b)
-                rows = [
+                J = [
                     torch.autograd.grad(v.sum(), b, retain_graph=True)[0]
                     for v in out.unbind(1)
                 ]
 
-            J, miss = torch.stack(rows, 1), y - out.detach()
-            cost = (self.unbend(miss) ** 2).sum(1) + self.mahalanobis(law, r - r0)[0]
-            better = cost < least
-            best = torch.where(better[:, None], r, best)
-            least = torch.where(better, cost, least)
+            # the slope of c, times the covariance of the law, and the way down
+            miss = goal - out.detach()
+            slope = torch.where(miss.abs() < self.gap / 2, 10, 1) / self.gap
+            J = torch.stack(J, 1) * slope[..., None]
+            C = J * sd
+            low = C[..., : self.n_lead] @ M.mT @ M
+            C = (C + torch.nn.functional.pad(low, pad)) * sd
+            down = start - r + (self.unbend(miss)[:, None] @ C)[:, 0]
+            first = least = cost(miss, r)
+            S, Jd, to = C @ J.mT, J @ down[..., None], r
 
-            if (miss.norm(dim=1) < tol * self.gap).all():
+            for damp in (10.0**e for e in range(7)):
+                v = torch.linalg.solve_ex(S + damp * eye, Jd)[0]
+                new = r + (down - (v.mT @ C)[:, 0]) / damp
+                q = cost(goal - self.encode(mean + new), new)
+                to = torch.where((q < least)[:, None], new, to)
+                least = torch.where(q < least, q, least)
+
+            best[at] = to
+            at = at[least < (1 - tol) * first]
+
+            if not len(at):
                 break
-
-            A = J * torch.exp(log_sd)[:, None]
-            low = A[..., : self.n_lead] @ M.mT @ M
-            C = A + torch.nn.functional.pad(low, (0, n_rest))
-            gain = torch.linalg.solve_ex(C @ A.mT, C)[0]
-            rhs = miss[:, None] + (r - r0)[:, None] @ J.mT
-            to = r0 + torch.exp(log_sd) * (rhs @ gain)[:, 0]
-            step = torch.where(better[:, None], to - r, step / 4)
-            r = best + step
 
         return best
 

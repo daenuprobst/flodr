@@ -280,16 +280,15 @@ class FloDR(ClassNamePrefixFeaturesOutMixin, TransformerMixin, BaseEstimator):
 
         return self._run(lambda z: flow.axes.raw(flow.inverse(z)).float(), Z)
 
-    # decodes [y, 0]: the residual set to zero
+    # the mean of what lies at each position, which the network itself may place elsewhere
     def inverse_transform(self, Y):
-        Y = self._check_map(Y)
+        Y, flow = self._check_map(Y), self.flow_
 
-        return self.inverse_latent(np.pad(Y, ((0, 0), (0, self.flow_.d - Y.shape[1]))))
+        return self._run(lambda y: flow.axes.raw(flow.centre(y)).float(), Y)
 
-    # the most likely input at each position, moved by Gauss-Newton steps until the encoder
-    # itself puts it there. tol is a share of the spacing of neighbouring fitted points;
-    # n_neighbors is accepted for older code
-    def decode(self, Y, n_neighbors=15, tol=1e-3, max_steps=20):
+    # the most likely input that the network places at each position. A row rests once a step
+    # gains it less than the share tol; n_neighbors is accepted for older code
+    def decode(self, Y, n_neighbors=15, tol=1e-3, max_steps=50):
         def zero(flow, y):
             return y.new_zeros(len(y), flow.d - flow.k)
 
