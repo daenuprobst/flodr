@@ -23,7 +23,8 @@ import flodr
 flodr.default_device()  # "cuda" when PyTorch sees a GPU, otherwise "cpu"
 ```
 
-FloDR runs on the CPU as well, several times slower.
+FloDR runs on the CPU as well, about twenty times slower: on eight cores, 2,000 points take two and a half minutes, or
+45 seconds with `fast=True`.
 
 ## From source
 

@@ -18,8 +18,9 @@ flodr.TrainConfig
 flodr.raw_recipe
 ```
 
-Returns the `TrainConfig` the estimator starts from. Overriding `iters` without `lr` rescales the learning rate so
-that their product stays at 16, with the rate capped at 0.02.
+Returns the `TrainConfig` the estimator starts from. `n` is the number of points; above 12,800 the drawing steps grow
+with its root. `iters` sets the total of `draw_iters` and `score_iters`, the other phases scale with it, and fewer
+steps are longer ones, up to twice.
 
 ## `train_flodr`
 
@@ -27,8 +28,8 @@ that their product stays at 16, with the rate capped at 0.02.
 flodr.train_flodr
 ```
 
-Trains a flow on whitened coordinates `Xp` and graph edges `ei`, `ej`. Returns the layout, the round-trip error and
-reconstruction errors, and the flow when `return_model=True`.
+Trains a flow on the inputs `Xp` and the graph edges `ei`, `ej` with weights `w`. Returns the layout, the round-trip
+error and the reconstruction error, and the flow when `return_model=True`.
 
 ## `Flow`
 
@@ -36,16 +37,9 @@ reconstruction errors, and the flow when `return_model=True`.
 flodr.Flow
 ```
 
-The normalising flow, a stack of affine couplings. `flow(x)` maps whitened inputs to latent coordinates and
-`flow.inverse(z)` maps them back. `flow.log_prob(x)` gives the log density once the density is fitted.
-
-## `Coupling`
-
-```python source
-flodr.Coupling
-```
-
-One affine coupling layer of the flow.
+The network, a bijection between the principal coordinates of an input, `x = flow.axes.coords(X)`, and its position
+with its residual. `flow(x)` maps coordinates to latents and `flow.inverse(z)` maps them back, `flow.axes.raw(x)`
+returns to the input. `flow.log_prob(x)` gives the log density once it is fitted.
 
 ## Data helpers
 
@@ -62,7 +56,7 @@ flodr.preprocess
 |---|---|
 | `raw_coords` | the PCA whitening, with its forward and inverse maps |
 | `fuzzy_knn_graph` | the fuzzy neighbour graph used for training |
-| `knn_search` | the exact nearest neighbours of every point |
+| `knn_search` | nearest neighbours of every point, exact on the GPU |
 | `global_pairs` | random pairs for the global terms |
 | `find_ab` | the parameters of the layout kernel |
 | `preprocess` | PCA to at most `n_components` components scaled to unit variance, optionally with its inverse and transform |

@@ -19,7 +19,7 @@ export default defineConfig({
 	integrations: [
 		starlight({
 			title: 'FloDR',
-			description: 'Invertible dimensionality reduction with a normalising flow',
+			description: 'Invertible dimensionality reduction with one network',
 			social: [{ icon: 'github', label: 'GitHub', href: 'https://github.com/daenuprobst/flodr' }],
 			editLink: { baseUrl: 'https://github.com/daenuprobst/flodr/edit/main/docs/' },
 			customCss: ['./src/styles/custom.css'],

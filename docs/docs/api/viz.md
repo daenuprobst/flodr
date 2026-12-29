@@ -2,7 +2,7 @@
 title: flodr.viz
 ---
 
-Every plotting function takes `ax=None` (a new axes) and returns the axes. See [Visualisation](../guide/visualisation.md).
+Every `plot_` function takes `ax=None` (a new axes) and returns the axes. See [Visualisation](../guide/visualisation.md).
 
 ```python source
 flodr.viz.plot_embedding
@@ -11,6 +11,7 @@ flodr.viz.plot_ranks
 flodr.viz.plot_paths
 flodr.viz.plot_band
 flodr.viz.plot_audit
+flodr.viz.landscape
 flodr.viz.frame
 flodr.viz.palette
 flodr.viz.save
@@ -24,6 +25,7 @@ flodr.viz.save
 | `plot_paths` | paths over a map; `ends` names their ends, `far` dashes steps far from the training points |
 | `plot_band` | a value decoded along a path, with its band |
 | `plot_audit` | the result of `flodr.audit`: the labels and the hidden information |
+| `landscape` | a cut through the map: how many points live along it, what they are like, and new points that do not belong; returns the figure, `width` in mm |
 | `palette` | a colour per label, tab10 for up to ten labels, else tab20 |
 | `frame` | sets a square 1:1 window around the map |
 | `save` | saves with tight bounds |

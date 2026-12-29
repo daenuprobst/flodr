@@ -15,6 +15,7 @@ viz.plot_ranks([cert["fibre"]["ranks"], cert["map"]["ranks"]])   # a certificate
 viz.plot_paths(Y, [path], labels=labels)                   # paths over the map
 viz.plot_band(bands["lo"][:, g], bands["hi"][:, g], mean)  # a value decoded along a path
 viz.plot_audit(res)                                        # hidden information
+viz.landscape(model, X, new=X_new)                         # a cut through the map
 viz.save(fig, "figure.pdf")
 ```
 
@@ -24,3 +25,25 @@ viz.save(fig, "figure.pdf")
 
 `plot_frontier` in the [benchmark](../examples/benchmark.md). The figures in these pages come from the examples,
 which use `flodr.viz` throughout.
+
+## The landscape
+
+`landscape` cuts through the map along a path over the middles of all groups. The ground shows how many points live
+along the cut and the strip below what they are like, their columns or, for images, the images themselves. New points
+that do not belong where they landed stand in the sky, the rarer the higher.
+
+```python
+fig = viz.landscape(
+    model,
+    images,                       # what to show, a row per fitted point: a table or (n, height, width) images
+    new={"handwritten digits": X_new},
+    held=X_test,                  # sets the line that 1 in 20 points crosses by chance
+    groups=labels,
+)
+```
+
+![A cut through the Fashion-MNIST map, with handwritten digits in the sky](../images/fashion_landscape.png)
+
+A walk from the bags through the garments to the shoes. No image lies between the trousers and the sneakers, so the
+ground is empty there. 40 of 60 handwritten digits do not belong where they landed. Of the 5,000 kept-out images 258
+cross the line, 250 are expected to by chance.

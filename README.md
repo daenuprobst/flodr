@@ -2,9 +2,9 @@
 
 **[Documentation](https://daenuprobst.github.io/flodr/)**
 
-Dimensionality reduction built on an invertible normalising flow. The first `n_components` coordinates of the flow
-are the map and the rest are a residual, so the fitted map has an exact inverse and an exact density. FloDR follows
-the scikit-learn estimator interface, like UMAP.
+Dimensionality reduction built on one invertible network. The first `n_components` of its outputs are the map and the
+rest are a residual, so the fitted map has an exact inverse and a density. FloDR follows the scikit-learn estimator
+interface, like UMAP.
 
 ![](assets/flow_morph_bmarrow_white.gif)
 
@@ -25,11 +25,14 @@ from flodr import FloDR, audit, viz
 model = FloDR(random_state=0).fit(X)
 Y = model.embedding_                         # the map
 
-Y_new = model.transform(X_new)               # one pass through the flow
+Y_new = model.transform(X_new)               # one pass through the network
 Y_opt = model.transform_opt(X_new)           # optimised against the training map, as UMAP's transform
-X_back = model.decode(Y[:10])                # positions back to inputs, from the fitted points around them
 Z = model.transform_latent(X_new)            # the map, then the residual
 X_same = model.inverse_latent(Z)             # exact up to float precision
+
+X_back = model.decode(Y[:10])                # the most likely input at each position
+draws = model.sample(Y[:10], 100)            # inputs that could lie there
+ways = model.fibre_axes(Y[:10])              # the directions in which they differ
 
 logp = model.score_samples(X_new)            # log density
 cert = model.coverage_certificate(X_new)     # is the density a law of new points?
@@ -40,16 +43,17 @@ fig, ax = plt.subplots(1, 3, figsize=(12, 4))
 viz.plot_embedding(Y, labels, ax=ax[0])
 viz.plot_ranks([cert["fibre"]["ranks"], cert["map"]["ranks"]], ax=ax[1])
 viz.plot_audit(res, axes=ax[2], show_labels=False)
+viz.landscape(model, X, new=X_new)           # a cut through the map, and new points that do not belong
 ```
 
 | Parameter | Default | |
 |---|---|---|
 | `n_components` | `2` | dimension of the map |
 | `w` | `2.0` | weight of the distance order: 0 keeps neighbourhoods only, larger keeps more global structure |
-| `axes` | `"hinge"` | start from the plane that best keeps the input's distance order, the same for every seed; `"variance"` from the leading principal components, or `"heat"` from the heat geometry of the neighbour graph |
-| `density` | `True` | fit the density, needed by `score_samples` and the certificates |
-| `max_iter` | `None` | training steps, 6,400 by default |
-| `fast` | `False` | a quarter of the steps on two of the four coupling layers: about four times faster on large data, with fewer neighbours kept there |
+| `axes` | `None` | start every clump of the data from the layout that suits it; `"variance"` starts from the leading principal components, `"hinge"` from the plane that best keeps the input's distance order, `"heat"` from the heat geometry of the neighbour graph |
+| `density` | `True` | offer the density, needed by `score_samples` and the certificates |
+| `max_iter` | `None` | training steps, 1,500 by default and more above 12,800 points |
+| `fast` | `False` | 30 % of the steps, with fewer neighbours kept on large data |
 | `random_state` | `0` | seed |
 | `device` | `None` | the GPU when there is one |
 

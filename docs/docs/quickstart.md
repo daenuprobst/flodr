@@ -13,11 +13,13 @@ train, test = np.arange(len(X)) % 5 != 0, np.arange(len(X)) % 5 == 0
 model = FloDR(random_state=0).fit(X[train])
 Y = model.embedding_                              # the map of the training points
 
-Y_new = model.transform(X[test])                  # one pass through the flow
+Y_new = model.transform(X[test])                  # one pass through the network
 Y_opt = model.transform_opt(X[test])              # optimised against the training map
-X_back = model.inverse_transform(Y[:10])          # positions back to the input
 Z = model.transform_latent(X[test])               # the map, then the residual
 X_same = model.inverse_latent(Z)                  # exact up to float precision
+
+X_back = model.decode(Y[:10])                     # the most likely input at each position
+draws = model.sample(Y[:10], 100)                 # inputs that could lie there
 
 logp = model.score_samples(X[test])               # log density
 cert = model.coverage_certificate(X[test])        # is the density a law of new points?
