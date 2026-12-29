@@ -103,7 +103,7 @@ def route(stages, n=160):
     return np.stack([np.interp(t, s, Q[:, j]) for j in (0, 1)], 1).astype(np.float32)
 
 
-# genes decoded along two lineages: exact draws from p(x | y) at each position, their
+# genes decoded along two lineages: draws from p(x | y) at each position, their
 # 90% conformal band calibrated on held-out cells, and the mean of the 30 nearest cells
 paths = [route(stages) for stages, _ in PATHS]
 gap = np.percentile(tree.query(Y, k=2)[0][:, 1], 99)
@@ -129,7 +129,7 @@ for p, (path, (_, names)) in enumerate(zip(paths, PATHS)):
         ax.set_xticklabels([ends[p][0][0], ends[p][1][0]])
 key = [
     Patch(color="#DCD3DC", label="90% conformal band"),
-    Line2D([], [], c="#AA4499", label="mean of 256 exact draws"),
+    Line2D([], [], c="#AA4499", label="mean of 256 draws"),
     Line2D(
         [], [], ls="", marker="_", c="#2E8B7A", label="mean of the 30 nearest cells"
     ),

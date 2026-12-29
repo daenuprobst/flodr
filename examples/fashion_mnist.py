@@ -41,8 +41,8 @@ plt.rcParams.update(viz.RC)
 
 
 def decode(positions):
-    # each position from the 15 training images nearest it on the map, and the class of the
-    # nearest
+    # the most likely image at each position, and the class of the training image nearest
+    # to it
     x = pca.inverse_transform(model.decode(positions) * sd + mean)
     nearest = tree.query(positions)[1]
     return np.clip(x / 255, 0, 1).reshape(-1, 28, 28), labels[train][nearest]
@@ -173,3 +173,18 @@ for r, (idx, name) in enumerate(
         if i == 0:
             a.set_title(name, loc="left", fontsize=10)
 viz.save(fig, OUT / "fashion_density.png", dpi=200)
+
+# a cut through the map: what the images along it look like, and in the sky those that do
+# not belong where they land, here handwritten digits
+digits = fetch_openml(
+    "mnist_784", version=1, return_X_y=True, as_frame=False, parser="liac-arff"
+)[0][:60]
+new = ((pca.transform(digits) - mean) / sd).astype(np.float32)
+fig = viz.landscape(
+    model,
+    pixels[train].reshape(-1, 28, 28),
+    new={"handwritten digits": new},
+    held=X[test],
+    groups=labels[train],
+)
+viz.save(fig, OUT / "fashion_landscape.png", dpi=200)

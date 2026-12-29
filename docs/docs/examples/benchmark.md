@@ -16,10 +16,11 @@ structure). It takes about fifteen minutes with a GPU.
 
 ![recall@15 against CPD for five methods on paul15 and Fashion-MNIST](../images/frontier.png)
 
-FloDR keeps the most global structure on both: CPD 0.71 on paul15, against 0.33 for openTSNE and 0.05 for UMAP, and
-0.40 on Fashion-MNIST, against 0.11 and 0.09. Its recall is within 0.03 of the best, openTSNE (0.418 against 0.392 on
-Fashion-MNIST). Without the distance order its CPD falls to that of the neighbour methods (0.21 and 0.08), so the gain
-comes from the term weighted by `w`. PCA keeps distances but loses neighbourhoods.
+FloDR keeps the most global structure on both: CPD 0.83 on paul15, against 0.33 for openTSNE and 0.06 for UMAP, and
+0.63 on Fashion-MNIST, against 0.11 and 0.09. It also keeps the most neighbours: recall 0.18 against 0.17 for openTSNE
+and 0.10 for UMAP on paul15, and 0.44 against 0.42 and 0.28 on Fashion-MNIST. Without the distance order its CPD falls
+to 0.20 and 0.14 and its recall rises by 0.02, so the distances come from the term weighted by `w`. PCA keeps
+distances but loses neighbourhoods.
 
 ## The script
 

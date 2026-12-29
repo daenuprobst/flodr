@@ -13,9 +13,9 @@ genes, and keeps the other 546 to calibrate and test. It loads the data through 
 a GPU.
 
 ```
-w = 0: recall 0.278, CPD 0.577
-w = 2 (default): recall 0.274, CPD 0.831
-w = 2, axes="heat": recall 0.274, CPD 0.816
+w = 0: recall 0.313, CPD 0.574
+w = 2 (default): recall 0.305, CPD 0.882
+w = 2, axes="heat": recall 0.299, CPD 0.851
 coverage certificate: undecided
 FloDR label: level 0.008 nats (1% of what the profile recovers), global p 0.01 (certified), ...
 PCA label: level 0.130 nats (11% of what the profile recovers), global p 0.01 (certified), ...
