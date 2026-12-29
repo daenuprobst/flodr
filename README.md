@@ -73,6 +73,9 @@ The documentation is a Starlight site built from `docs/docs/*.md` and the signat
 
 ## Reproducing the paper
 
+The paper uses version 0.3.0, and some of its scripts set options that later versions no longer have. Run them from
+its tag, `git checkout v0.3.0`.
+
 `scripts/` holds one script per figure and table of the paper, named after it (`fig2.py`, `table1.py`,
 `ed_table1.py`, `supp_table1.py`, ...), with `scripts/common.py` for the data, the methods and the scores they share
 and `scripts/openproblems.py` for the OpenProblems scores, shared in the same way. Each script fits what it needs,
