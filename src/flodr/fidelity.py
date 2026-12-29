@@ -288,8 +288,8 @@ def _jvp(fn, z, e):
 @torch.no_grad()
 def faithful_scale(est, X, h, n_steps, threshold, chunk=512):
     # rho(h) = ||F^-1(F(x) + J e) - (x + e)|| / ||e|| in input units, for steps e drawn h
-    # times as wide as the residual's law at the cell, median over n_steps; J e by
-    # forward-mode AD, so no d x d Jacobian
+    # times as wide as the residual's law at the cell, median over n_steps, without c, which
+    # only carries the last digits of a position; J e by forward-mode AD, so no d x d Jacobian
     flow, dev, k = est.flow_, est._device, est.flow_.k
     hs = np.asarray(h, np.float64)
     gen = torch.Generator(device=dev)
@@ -297,7 +297,7 @@ def faithful_scale(est, X, h, n_steps, threshold, chunk=512):
     rho, pos = np.empty((len(X), len(hs))), np.empty((len(X), k))
 
     def size(v):
-        return flow.axes.units(v[:, : len(flow.axes.sd)]).norm(dim=1)
+        return flow.axes.units(v[:, : flow.d - k]).norm(dim=1)
 
     for i in range(0, len(X), chunk):
         x = flow.axes.coords(torch.as_tensor(X[i : i + chunk], device=dev))

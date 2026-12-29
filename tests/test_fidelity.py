@@ -60,13 +60,12 @@ def known_law(m, var_r, affine=False):
 
 
 def cells(t, var_r, seed=2, n=N_CELLS):
-    # a cell is a training position and a residual of variance var_r
-    rng = np.random.default_rng(seed)
-    k, d = t.flow_.k, t.flow_.d
-    y = t.transform_latent(t._X[rng.integers(0, N, n)])[:, :k]
-    r = rng.standard_normal((n, d - k)) * np.sqrt(np.asarray(var_r))
+    # a residual of variance var_r and last coordinates as wide as those of the input. The
+    # law is the same everywhere, so it doesn't matter where the network puts a cell
+    sd = np.sqrt(np.append(var_r, np.ones(t.flow_.k)))
+    z = np.random.default_rng(seed).standard_normal((n, D)) * sd
 
-    return t.inverse_latent(np.hstack([y, r]).astype(np.float32))
+    return t.flow_.axes.raw(torch.as_tensor(z)).float().numpy()
 
 
 def test_correct_law_certified(base):
@@ -157,8 +156,8 @@ def test_precision_reference_calibrated(base):
     assert cert["precision"]["passed"]
 
 
-# cells drawn from a fitted model's own law, positions included, certify, and with residuals twice
-# as wide they are refused
+# cells drawn from a fitted model's own law certify, for the coverage positions included, and
+# with residuals twice as wide they are refused
 def test_draws_of_the_fitted_law():
     rng = np.random.default_rng(1)
     X = rng.normal(size=(4, D))[rng.integers(0, 4, 400)] * 4 + rng.normal(size=(400, D))
@@ -173,9 +172,16 @@ def test_draws_of_the_fitted_law():
         r = fl.sample_residual(y, g)
 
     right, wide = (m.inverse_latent(torch.cat([y, s * r], 1)) for s in (1, 2))
-    cover, energy = m.coverage_certificate(right), m.energy_certificate(right, 99)
+    cover = m.coverage_certificate(right)
     assert cover["fibre"]["certifies"] == cover["map"]["certifies"] == "certified"
     assert cover["certifies"] == "certified"
-    assert energy["energy"]["certifies"] == "certified"
     assert m.coverage_certificate(wide)["certifies"] == "refused"
-    assert m.energy_certificate(wide, 99)["certifies"] == "refused"
+
+    # the last coordinates of the draws are as wide as those of the input
+    with torch.no_grad():
+        mean, c = fl.mean(fl.decode(y)), torch.randn(y.shape, generator=g)
+        x = [fl.axes.raw(torch.cat([mean + s * r, c], 1)).float() for s in (1, 2)]
+
+    right, wide = (m.energy_certificate(v.numpy(), 99) for v in x)
+    assert right["energy"]["certifies"] == "certified"
+    assert wide["certifies"] == "refused"

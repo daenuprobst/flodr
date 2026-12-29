@@ -1,8 +1,9 @@
-# conformal fibre bands on a tiny CPU fit: exact fibre draws, the finite-sample rank, the
-# region merge and Mondrian coverage on fresh exchangeable cells
+# conformal fibre bands on a tiny CPU fit: draws from the law of a fibre, the finite-sample
+# rank, the region merge and Mondrian coverage on fresh exchangeable cells
 
 import numpy as np
 import pytest
+import torch
 from scipy.spatial import cKDTree
 
 from flodr import FloDR
@@ -45,7 +46,7 @@ def est():
     return m
 
 
-def test_draws_reembed_at_their_pixel(est):
+def test_draws_lie_near_their_pixel(est):
     emb = est.embedding_
     lo, hi = emb.min(0), emb.max(0)
     spacing = np.median(cKDTree(emb).query(emb, k=2)[0][:, 1])
@@ -59,17 +60,15 @@ def test_draws_reembed_at_their_pixel(est):
     Xd, l_d, Yd = sample_fibre(est, Y, n_draws=32, seed=3)
     assert Xd.shape == (32, len(Y), D) and np.isfinite(l_d).all()
 
-    err = np.sqrt(((Yd - Y[None]) ** 2).sum(-1))
-    assert err.max() <= 1e-4 * spacing
-    assert (reg._bins(Yd.reshape(-1, 2)).reshape(32, -1) == occ[None]).all()
+    # a draw's l and position are those the estimator gives an input row
+    l_x, Yt = fibre_score(est, Xd.reshape(-1, D))
+    assert np.allclose(l_x, l_d.ravel(), atol=1e-3)
+    assert np.sqrt(((Yt - Yd.reshape(-1, 2)) ** 2).sum(-1)).max() <= 1e-3 * spacing
 
-    # back through the float32 whitening, as a user would re-embed them
-    Yt = est.transform(Xd.reshape(-1, D)).reshape(Yd.shape)
-    assert np.sqrt(((Yt - Y[None]) ** 2).sum(-1)).max() <= 1e-3 * spacing
-
-    # a draw's l is the same l the estimator gives an input row
-    l_x, _ = fibre_score(est, Xd[0])
-    assert np.allclose(l_x, l_d[0], atol=1e-3)
+    # the last coordinates only hold the last digits of a position. In a draw they are as
+    # wide as in the input, not what would put it at its pixel
+    x = est.flow_.axes.coords(torch.as_tensor(Xd.reshape(-1, D)))
+    assert 0.9 < float(x[:, -2:].std()) < 1.1
 
 
 def test_threshold_rank():
@@ -164,17 +163,17 @@ def test_bands_are_kept_draw_quantiles(est):
 
 
 def test_padded_draws_are_scored_as_input_rows():
-    # 10 features get two empty columns, in which a draw carries its position
+    # 10 features get two empty columns, which a draw leaves empty
     X = blobs(300, 11)[:, :10]
     m = short_fit(X)
     assert m.flow_.axes.n_pad == 2
 
     Xd, l_d, Yd = sample_fibre(m, m.embedding_[:20], n_draws=32, seed=0)
     assert Xd.shape == (32, 20, 10)
-    assert np.abs(Yd - m.embedding_[:20][None]).max() <= 1e-4
 
-    l_x, _ = fibre_score(m, Xd.reshape(-1, 10))
+    l_x, Yt = fibre_score(m, Xd.reshape(-1, 10))
     assert np.allclose(l_x, l_d.ravel(), atol=1e-3)
+    assert np.allclose(Yt, Yd.reshape(-1, 2), atol=1e-4)
 
     cp = FibreConformal(m, ALPHA).fit(blobs(300, 12)[:, :10])
     assert cp.bands(m.embedding_[:20], n_draws=64)["kept"].mean() > 0.5

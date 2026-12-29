@@ -7,14 +7,16 @@ from scipy.spatial import cKDTree
 
 def _draws(flow, y, n_draws, gen):
     # draw-major rows, so a reshape to (n_draws, len(y), .) lines them up
-    y = y.repeat(n_draws, 1)
-    x = flow.inverse(torch.cat([y, flow.sample_residual(y, gen)], 1))
-    # cells are scored with zeros in the padding columns, so a draw is scored as the input
-    # row it becomes; on a padded fit it re-embeds near y, not at it
-    row = x.clone()
-    row[:, len(flow.axes.sd) :] = 0
+    y = y.repeat(n_draws, 1).to(flow.gap.dtype)
+    b = flow.mean(flow.decode(y)) + flow.sample_residual(y, gen)
+    # c would only make up for where the encoder puts a draw, far from what the input has
+    # there, so it gets the input's own spread: none in a padding column. The draw then lies
+    # near y, not at it, and is scored as the input row that it is
+    c = torch.randn(len(b), flow.k, dtype=b.dtype, device=b.device, generator=gen)
+    x = torch.cat([b, c], 1)
+    x[:, len(flow.axes.sd) :] = 0
 
-    return x, flow.log_prob_parts(row)[1].view(n_draws, -1)
+    return x, flow.log_prob_parts(x)[1].view(n_draws, -1)
 
 
 def fibre_score(est, X, chunk=None, noised=False):
@@ -57,7 +59,8 @@ def _fibre_chunks(est, Y, n_draws, seed, width):
 
 
 def sample_fibre(est, Y, n_draws=64, seed=0):
-    # exact draws from p(x|y): r ~ p(r|y), x = f^-1(y, r), with log p(r|y) and where they lie
+    # draws from the law of the residual at each position, with log p(r | y) and where the
+    # network places them: near it. FloDR.sample moves them onto it
     chunks = _fibre_chunks(est, Y, n_draws, seed, est.n_features_in_)
     _, xs, ls, ys = zip(*chunks)
 
