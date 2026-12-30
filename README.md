@@ -6,7 +6,11 @@ Dimensionality reduction built on one invertible network. The first `n_component
 rest are a residual, so the fitted map has an exact inverse and a density. FloDR follows the scikit-learn estimator
 interface, like UMAP.
 
-![](assets/flow_morph_bmarrow_white.gif)
+![Six mammoths in 3-D, their one map, and blood cells decoded at the cursor](https://raw.githubusercontent.com/daenuprobst/flodr/main/assets/mammoths_cells.gif)
+
+Data: [mammoth](https://3d.si.edu/object/3d/mammuthus-primigenius-blumbach:341c96cd-f967-4540-8ed1-d3fc56d31f12),
+Smithsonian Institution, CC0; 17,092 blood cells of [BloodMNIST](https://zenodo.org/records/10519652), Acevedo et al.
+2020, CC BY 4.0, turned and some mirrored to one orientation before the fit.
 
 ## Installation
 
