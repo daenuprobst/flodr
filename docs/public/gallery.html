@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>FloDR gallery</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="Maps of 183 data sets, all drawn by FloDR with one setting.">
+<link rel="icon" href="logo.svg" type="image/svg+xml">
+<link rel="stylesheet" href="site.css">
+</head>
+<body>
+<a class="skip" href="#maps">Skip to the maps</a>
+<header class="bar"><nav aria-label="Site"><a class="home" href="./"><img src="logo.svg" width="26" height="26" alt=""><b>FloDR</b></a><a href="./">Overview</a><a href="gallery.html" aria-current="page">Gallery</a><a href="docs/">Docs</a><a href="https://github.com/daenuprobst/flodr">GitHub</a></nav></header>
+
+<div class="page">
+<nav class="toc" id="kinds" aria-label="Kind of data"></nav>
+<main>
+<h1>Gallery</h1>
+<p style="margin-top:16px">Maps of 183 data sets with 350 to 100,000 rows and 3 to 27,648 columns, all drawn with one setting. Colours are groups that the network never sees. Where no groups are known, light stands for dense. Pick a map to see its numbers.</p>
+<section id="pairs"></section>
+<section id="maps" style="margin-top:44px"><div class="wall" id="wall"></div></section>
+<section id="sources">
+<h2>Sources</h2>
+<p>The data are public. Tables, pictures and signals come from OpenML, the UCI Machine Learning Repository, the UCR Time Series Archive, MedMNIST, ANN-Benchmarks, Zenodo, scikit-learn, Hugging Face and the pages of their authors, cells from 10x Genomics, CELLxGENE, scVI-data, scVelo and scanpy. The mammoth is a scan by the Smithsonian Institution (USNM V23792, CC0). Shapes and clusters under “Made-up shapes” were generated.</p>
+</section>
+<footer><p>FloDR by Daniel Probst, MIT licence.</p></footer>
+</main>
+</div>
+
+<dialog id="one" aria-labelledby="oneTitle"><div class="one"><img id="onePicture" alt=""><div>
+<h2 id="oneTitle"></h2><dl id="oneList"></dl>
+<div class="dial"><button type="button" id="prev">Previous</button><button type="button" id="next">Next</button><button type="button" id="shut">Close</button></div>
+</div></div></dialog>
+<script src="gallery.js"></script>
+</body>
+</html>

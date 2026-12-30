@@ -1,6 +1,6 @@
 # FloDR
 
-**[Documentation](https://daenuprobst.github.io/flodr/)**
+**[Website](https://daenuprobst.github.io/flodr/)**, **[Documentation](https://daenuprobst.github.io/flodr/docs/)**
 
 Dimensionality reduction built on one invertible network. The first `n_components` of its outputs are the map and the
 rest are a residual, so the fitted map has an exact inverse and a density. FloDR follows the scikit-learn estimator

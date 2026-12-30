@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>FloDR: dimensionality reduction with one invertible network</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="FloDR draws a map of a table of numbers with one neural network that also runs backwards, places new rows and gives each row a density.">
+<meta property="og:title" content="FloDR: dimensionality reduction with one invertible network">
+<meta property="og:description" content="A map of a table of numbers, drawn by one neural network that also runs backwards.">
+<link rel="icon" href="logo.svg" type="image/svg+xml">
+<link rel="stylesheet" href="site.css">
+</head>
+<body>
+<a class="skip" href="#text">Skip to the text</a>
+<header class="bar"><nav aria-label="Site"><a class="home" href="./"><img src="logo.svg" width="26" height="26" alt=""><b>FloDR</b></a><a href="./" aria-current="page">Overview</a><a href="gallery.html">Gallery</a><a href="docs/">Docs</a><a href="https://github.com/daenuprobst/flodr">GitHub</a></nav></header>
+
+<div class="page">
+<nav class="toc" aria-label="Contents">
+<a href="#method"><i>1</i>Method</a>
+<a href="#inverse"><i>2</i>Inverse</a>
+<a href="#distances"><i>3</i>Distances</a>
+<a href="#new"><i>4</i>New rows</a>
+<a href="#density"><i>5</i>Density</a>
+<a href="#cut"><i>6</i>A cut through the map</a>
+<a href="#data"><i>7</i>Data sets</a>
+<a href="#code"><i>8</i>Availability</a>
+<a href="#refs"><i></i>References</a>
+</nav>
+
+<main id="text">
+<h1>FloDR: dimensionality reduction with one invertible network</h1>
+<p class="by">Daniel Probst. Version 0.4.0, MIT licence.</p>
+<div class="abstract">
+<p>FloDR draws a map of a table of numbers, with one point for every row. A single neural network gives each row its place, and it also runs backwards: for a place on the map it returns the input that belongs there. What a map cannot hold is kept as a residual, and map and residual together are the input again, up to rounding. The same network places rows it has never seen and gives every row a density. One setting serves all data. Half of the 183 maps in the <a href="gallery.html">gallery</a>, of 350 to 100,000 rows and 3 to 27,648 columns, took less than 15 seconds on one graphics card.</p>
+<div class="get"><code>pip install flodr</code><button class="link copy" type="button">Copy</button></div>
+</div>
+
+<figure id="fig1">
+<div class="two">
+<div><p class="lab"><b>a</b>Input, three columns</p><div class="plot"><canvas id="shapeIn" role="img" tabindex="0" aria-label="Five shapes in three dimensions: a knot, a cat, a mammoth, an S-curve and a Swiss roll"></canvas></div></div>
+<div><p class="lab"><b>b</b>Map</p><div class="plot" data-x="FloDR 1" data-y="FloDR 2"><canvas id="shapeMap" role="img" aria-label="The map of the five shapes, each laid flat, in the same arrangement"></canvas></div></div>
+</div>
+<figcaption><b>Figure 1.</b> Five shapes, fitted as one table of 15,000 rows. Drag <b>a</b> to turn it. Point at either panel to find the same rows in the other. Colour runs along each shape on the map and is the same in both. The mammoth is a scan of a skeleton [12].</figcaption>
+</figure>
+
+<section id="method">
+<h2><span>1</span>Method</h2>
+<p>The input is turned into its principal coordinates. For a map with <i>k</i> dimensions, the <i>k</i> least informative of them are set aside as <i>c</i>, and the others are <i>b</i>. FloDR computes</p>
+<div class="eq"><p><i class="y">y</i> = <i>f</i> (<i>b</i>) + <i>δ</i> <i>h</i> (<i>c</i>),<span></span><i class="r">r</i> = <i>b</i> − <i>g</i> (<i class="y">y</i>)</p>(1)</div>
+<p>where <i class="y">y</i> is the place on the map and <i class="r">r</i> the residual. The functions <i>f</i> and <i>g</i> are the two directions of one network with three hidden layers of 512 units: <i>f</i> reads a row and returns its place, <i>g</i> reads a place and returns the row expected there. <i>δ</i> is the median distance between nearest neighbours on the map and <i>h</i> a fixed increasing function, so that <i>c</i> moves a point by a fraction of the distance to its neighbour. Equation 1 is solved for the input by</p>
+<div class="eq"><p><i>b</i> = <i class="r">r</i> + <i>g</i> (<i class="y">y</i>),<span></span><i>c</i> = <i>h</i><sup>−1</sup> ((<i class="y">y</i> − <i>f</i> (<i>b</i>)) / <i>δ</i>)</p>(2)</div>
+<p>for any weights of the network. The pair (<i class="y">y</i>, <i class="r">r</i>) is therefore a bijection of the input before, during and after training [1].</p>
+<p>The map is drawn first. Every clump of the data starts from a plain layout, a bent one unrolled along the paths through its points [4]. Neighbours attract each other, all points repel each other [2, 3], and the order of the distances on the map is held to their order in the data. The network is then trained on the scores by which maps are judged, such as the share of nearest neighbours they keep, and the score that has gained least counts most [5]. In the end it learns the place of every row once more [6] and which row to expect at each place. All weights are trained with Muon [7].</p>
+<figure id="fig2">
+<div class="steps">
+<div><p><i>x</i></p><canvas class="digitX" width="28" height="28" role="img" aria-label="A digit"></canvas></div>
+<div data-sign="→"><p><i class="y">y</i></p><div class="plot"><canvas id="digitMap" role="img"></canvas></div></div>
+<div data-sign="→"><p><i>g</i> (<i class="y">y</i>)</p><canvas id="digitMean" width="28" height="28" role="img" aria-label="The digit expected at this place"></canvas></div>
+<div data-sign="+"><p><i class="r">r</i></p><canvas id="digitRest" width="28" height="28" role="img" aria-label="The difference between the digit and the expected one"></canvas></div>
+<div data-sign="="><p><i>x</i></p><canvas class="digitX" width="28" height="28" role="img" aria-label="The digit again"></canvas></div>
+</div>
+<div class="pick"><div class="tray" id="digitTray" style="--n:10"></div><span>Pick a digit</span></div>
+<figcaption><b>Figure 2.</b> One digit [8] there and back. The 784 pixels get a place among 70,000 digits. The residual is what the digit has beyond the one expected there, drawn as the difference of the two images. Over 10,000 digits, the largest difference between input and result in any pixel is 8.4 × 10<sup>−14</sup> of the grey range.</figcaption>
+</figure>
+</section>
+
+<section id="inverse">
+<h2><span>2</span>Inverse</h2>
+<p>For a row that has been mapped, equation 2 returns the input. For a place without a row, <code>decode</code> returns the most likely input that the network would put there. It uses the network alone and looks up no training row.</p>
+<figure id="fig3">
+<div class="wide">
+<div><p class="lab"><b>a</b>Map of 70,000 images</p><div class="plot" data-x="FloDR 1" data-y="FloDR 2"><canvas id="decodeMap" tabindex="0" role="img" aria-label="Map to decode from"></canvas></div></div>
+<div><p class="lab"><b>b</b>Input decoded at the marked place</p><canvas id="decoded" width="28" height="28" role="img" aria-label="Image decoded at the marked place"></canvas><p class="note" id="decodeNote" style="min-height:22px;margin-top:10px"></p><div class="dial" id="decodeData" role="group" aria-label="Data set"></div></div>
+</div>
+<figcaption><b>Figure 3.</b> Decoding. Move the pointer over <b>a</b>. Images were decoded at 40 × 40 places and are interpolated between them; they fade where no training image is near. Data: Fashion-MNIST [9] and MNIST [8].</figcaption>
+</figure>
+</section>
+
+<section id="distances">
+<h2><span>3</span>Distances</h2>
+<p>Two coordinates cannot hold all distances of a table. FloDR holds on to their order: what is farther away in the data should be farther away on the map.</p>
+<figure id="fig4">
+<div class="wide">
+<div><p class="lab"><b>a</b>Distances from <span id="hub">one group</span></p><div class="plot" data-x="FloDR 1" data-y="FloDR 2"><canvas id="groupMap" role="img"></canvas></div></div>
+<div class="side">
+<div><p class="lab"><b>b</b>Order of the groups, nearest on top</p><div class="ends"><span>in the data</span><span>on the map</span></div><div class="order" id="order"></div></div>
+<div><p class="lab"><b>c</b>200,000 pairs of rows, <i>ρ</i> = <span id="rho"></span></p><div class="hist"><div class="plot" data-x="rank in the data" data-y="rank on the map"><canvas id="ranks" width="48" height="48" role="img"></canvas></div></div></div>
+</div>
+</div>
+<div style="margin-top:14px"><select id="groupData" aria-label="Data set"></select></div>
+<figcaption><b>Figure 4.</b> Distances between groups are those between their means. In <b>a</b> and <b>b</b>, light lines lead to groups that are near in the data and blue lines to groups that are far. Click a group to start from it. <b>c</b>, Pairs by the rank of their distance; <i>ρ</i> is Spearman's rank correlation.</figcaption>
+</figure>
+</section>
+
+<section id="new">
+<h2><span>4</span>New rows</h2>
+<p>Equation 1 is a function of the input. A new row takes one pass through the network, and the map stays as it is.</p>
+<figure id="fig5">
+<div class="wide">
+<div><p class="lab"><b>a</b>New images on the finished map</p><div class="plot" data-x="FloDR 1" data-y="FloDR 2"><canvas id="newMap" role="img" aria-label="Map of 60,000 images with 1,000 new ones on it, coloured by character"></canvas></div></div>
+<div><p class="lab"><b>b</b>Some of the new images</p><div class="tray" id="newTray" style="--n:6"></div></div>
+</div>
+<figcaption><b>Figure 5.</b> A map fitted on 60,000 characters from old Japanese books [10] (grey), and 1,000 of the 10,000 characters that were kept out, placed on it afterwards and coloured by character. Placing all 10,000 took 0.048 s on an RTX 4070 Ti. Pick an image in <b>b</b> to find it in <b>a</b>.</figcaption>
+</figure>
+</section>
+
+<section id="density">
+<h2><span>5</span>Density</h2>
+<p>The factor by which equation 1 changes volumes is known everywhere, so the network also gives the log density of a row, fitted or new [1]. Rows with a low density are unusual for the data.</p>
+<figure id="fig6">
+<div class="wide">
+<div><p class="lab"><b>a</b>Density on the map</p><div class="plot" data-x="FloDR 1" data-y="FloDR 2"><canvas id="densityMap" role="img" aria-label="Map coloured by density"></canvas></div><div class="slide"><label for="share">least likely</label><input id="share" type="range" min="0" max="1" step=".001" value="1" aria-describedby="shareNote"><span>all</span></div><p class="note" id="shareNote"></p></div>
+<div><p class="lab"><b>b</b>Least likely</p><div class="tray" id="low" style="--n:6"></div><p class="lab" style="margin-top:26px">Most likely</p><div class="tray" id="high" style="--n:6"></div></div>
+</div>
+<figcaption><b>Figure 6.</b> 70,000 images of clothing [9]. In <b>a</b>, light points have a high density, and the slider keeps only the least likely share. Pick an image in <b>b</b> to find it in <b>a</b>.</figcaption>
+</figure>
+</section>
+
+<section id="cut">
+<h2><span>6</span>A cut through the map</h2>
+<p><code>viz.landscape</code> lays a line through the middles of all groups and unrolls the map along it. The ground shows how many rows lie at each point of the line, strips below it show what they are like, and groups of new rows get grounds of their own. Figure 7 asks where blood formation stops when a gene is missing.</p>
+<figure id="fig7">
+<div class="most">
+<div><p class="lab"><b>a</b>Mouse bone marrow</p><div class="plot" id="bloodPlot" data-x="FloDR 1" data-y="FloDR 2"><canvas id="bloodMap" role="img" aria-label="Map of normal progenitor cells with the cells of two knockouts and the line from A to A′"></canvas></div><ul class="key"><li style="--c:var(--rest)">normal, 2,416 fitted</li><li style="--c:var(--res)"><i>Cebpa</i><sup>Δ/Δ</sup>, 1,068 placed</li><li style="--c:var(--second)"><i>Cebpe</i><sup>−/−</sup>, 509 placed</li></ul></div>
+<div><p class="lab"><b>b</b>Cells along the line from A to A′, with gene expression in normal cells</p><div class="tracks" id="tracks"></div></div>
+</div>
+<figcaption><b>Figure 7.</b> Two knockouts in myeloid progenitors, data from Paul et al. [11]. The map was fitted on normal cells only, the others were placed on it afterwards. Outlines are the control cells of each knockout, 780 and 223. Without <i>Cebpa</i>, 10 of 1,068 cells resemble monocytes or neutrophils, against 275 of 780 controls. Without <i>Cebpe</i>, 48% of the cells gather at the neutrophils, against 9% of the controls. Cells were compared by their 15 nearest normal cells in gene space. Both agree with what is known of the two genes [11]. Ery, erythroid; MEP, megakaryocyte and erythroid progenitors; Mk, megakaryocyte; Baso, basophil; CMP, common myeloid progenitors; Mo, monocyte; Neu, neutrophil. 50 of the 3,993 cells lie outside the frame. Point at either panel to find the place in the other.</figcaption>
+</figure>
+<figure id="fig8">
+<picture class="scape"><source media="(max-width:760px)" srcset="data/landscape_narrow.webp"><img src="data/landscape.webp" width="2125" height="1056" loading="lazy" alt="A map of handwritten digits with a line through it, and the digits along this line. Sixty Japanese letters stand above the line that one in twenty digits crosses by chance."></picture>
+<figcaption><b>Figure 8.</b> The same cut for images. The map was fitted on 10,000 digits [8]. 500 other digits (hollow) and 60 Japanese letters [10] (pink) were placed on it afterwards. The upper part shows how rarely a digit differs as much from what the network expects at its place. All letters cross the dashed line, and 29 of the 500 digits, where 25 would by chance.</figcaption>
+</figure>
+</section>
+
+<section id="data">
+<h2><span>7</span>Data sets</h2>
+<p>One setting draws every map. Table 1 lists 16 of the 183 sets in the <a href="gallery.html">gallery</a>. Pick one to see its map.</p>
+<figure id="fig9">
+<div class="wide">
+<div class="scroll"><table><caption><b>Table 1.</b> Kept is the share of the ten nearest neighbours in the data that are also the ten nearest on the map, <i>ρ</i> the rank correlation of the distances between random rows. Times are for an RTX 4070 Ti.</caption><thead><tr><th scope="col">Data set</th><th scope="col">Rows</th><th scope="col">Columns</th><th scope="col">Kept</th><th scope="col"><i>ρ</i></th><th scope="col">Time</th></tr></thead><tbody id="sets"></tbody></table></div>
+<div class="stick"><div class="plot" data-x="FloDR 1" data-y="FloDR 2" id="setPlot"><canvas id="setMap" tabindex="0" role="img"></canvas></div><div class="dial" id="setDim" role="group" aria-label="Dimensions"></div><p class="note" id="setNote" aria-live="polite"></p></div>
+</div>
+<figcaption><b>Figure 9.</b> The map of the chosen set. Click a point to colour all others by their true distance from it.</figcaption>
+</figure>
+</section>
+
+<section id="code">
+<h2><span>8</span>Availability</h2>
+<p>FloDR is a Python package with the interface of scikit-learn. It needs Python 3.11 or newer and trains on a CUDA GPU when there is one, on request on the GPU of an Apple silicon Mac, and otherwise on the CPU.</p>
+<pre>from flodr import FloDR, viz
+
+model = FloDR().fit(X)
+Y = model.embedding_
+
+Y_new = model.transform(X_new)
+logp = model.score_samples(X_new)
+X_at = model.decode(Y[:10])
+
+Z = model.transform_latent(X)
+X_same = model.inverse_latent(Z)
+
+viz.landscape(model, X, new=X_new)</pre>
+<p>The <a href="docs/">documentation</a> explains <a href="docs/installation/">installation</a>, all settings and three worked examples. The source is on <a href="https://github.com/daenuprobst/flodr">GitHub</a>.</p>
+</section>
+
+<section id="refs">
+<h2>References</h2>
+<ol class="refs">
+<li>L. Dinh, D. Krueger, Y. Bengio. NICE: Non-linear independent components estimation. <a href="https://arxiv.org/abs/1410.8516">arXiv:1410.8516</a>, 2014.</li>
+<li>L. McInnes, J. Healy, J. Melville. UMAP: Uniform manifold approximation and projection for dimension reduction. <a href="https://arxiv.org/abs/1802.03426">arXiv:1802.03426</a>, 2018.</li>
+<li>S. Damrich, J. N. Böhm, F. A. Hamprecht, D. Kobak. From t-SNE to UMAP with contrastive learning. ICLR, 2023.</li>
+<li>J. B. Tenenbaum, V. de Silva, J. C. Langford. A global geometric framework for nonlinear dimensionality reduction. Science 290, 2000.</li>
+<li>J. F. Nash. The bargaining problem. Econometrica 18, 1950.</li>
+<li>M. Á. Carreira-Perpiñán, M. Vladymyrov. A fast, universal algorithm to learn parametric nonlinear embeddings. NIPS, 2015.</li>
+<li>K. Jordan et al. Muon: An optimizer for hidden layers in neural networks. 2024.</li>
+<li>Y. LeCun, L. Bottou, Y. Bengio, P. Haffner. Gradient-based learning applied to document recognition. Proceedings of the IEEE 86, 1998.</li>
+<li>H. Xiao, K. Rasul, R. Vollgraf. Fashion-MNIST: a novel image dataset for benchmarking machine learning algorithms. <a href="https://arxiv.org/abs/1708.07747">arXiv:1708.07747</a>, 2017.</li>
+<li>T. Clanuwat et al. Deep learning for classical Japanese literature. <a href="https://arxiv.org/abs/1812.01718">arXiv:1812.01718</a>, 2018. “KMNIST Dataset” (created by CODH), adapted from “Kuzushiji Dataset” (created by NIJL and others), <a href="https://doi.org/10.20676/00000341">doi:10.20676/00000341</a>, <a href="https://creativecommons.org/licenses/by-sa/4.0/">CC BY-SA 4.0</a>.</li>
+<li>F. Paul et al. Transcriptional heterogeneity and lineage commitment in myeloid progenitors. Cell 163, 2015. Data: <a href="https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE72857">GSE72857</a>.</li>
+<li>Smithsonian Institution. Mammuthus primigenius (Blumbach), USNM V23792, <a href="https://3d.si.edu/object/3d/mammuthus-primigenius-blumbach:341c96cd-f967-4540-8ed1-d3fc56d31f12">3-D scan</a>, CC0.</li>
+</ol>
+</section>
+
+<footer><p>The <a href="gallery.html#sources">sources of the other data sets</a> are listed in the gallery. The typeface is <a href="fonts/LICENSE.txt">TeX Gyre Heros</a>.</p></footer>
+</main>
+</div>
+
+<script src="menu.js"></script>
+<script src="page.js"></script>
+</body>
+</html>

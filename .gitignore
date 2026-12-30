@@ -219,6 +219,7 @@ cache/
 tables/
 
 data/
+!docs/public/data/
 
 figures/
 
