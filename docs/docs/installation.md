@@ -2,7 +2,7 @@
 title: Installation
 ---
 
-FloDR is on PyPI and needs Python 3.11 or newer. It trains with PyTorch and uses the GPU when one is available.
+FloDR is on PyPI and needs Python 3.11 or newer. It trains with PyTorch and uses a CUDA GPU when one is available.
 
 ```bash
 pip install flodr
@@ -20,11 +20,15 @@ after it.
 ```python
 import flodr
 
-flodr.default_device()  # "cuda" when PyTorch sees a GPU, otherwise "cpu"
+flodr.default_device()  # "cuda" when PyTorch sees a CUDA GPU, otherwise "cpu"
 ```
 
 FloDR runs on the CPU as well, about twenty times slower: on eight cores, 2,000 points take two and a half minutes, or
 45 seconds with `fast=True`.
+
+On an Apple silicon Mac, `FloDR(device="mps")` trains the network on the GPU of the Mac. This needs PyTorch 2.8 or
+newer and is never chosen by itself. That GPU has no double precision, so the search for neighbours runs on the CPU,
+and the fitted model stays there.
 
 ## From source
 

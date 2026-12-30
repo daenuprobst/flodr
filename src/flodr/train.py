@@ -10,7 +10,13 @@ from torch.utils.checkpoint import checkpoint
 from tqdm.auto import tqdm
 
 from .data import Axes, fuzzy_graph, knn_query
-from .device import StepGraphs, default_device, reproducible
+from .device import (
+    StepGraphs,
+    default_device,
+    exact_device,
+    random_below,
+    reproducible,
+)
 from .heat import heat_coordinates, heat_rotation, hinge_rotation
 from .model import BASE_WIDTH, CHUNK, N_LEAD, Flow
 from .scores import (
@@ -187,7 +193,7 @@ def attraction(d2, w, overlap):
 
 
 def _step(opt, params, lr):
-    norm = torch.nn.utils.clip_grad_norm_(params, 5.0, foreach=True)
+    norm = torch.nn.utils.clip_grad_norm_(params, 5.0)
     opt.step(torch.isfinite(norm), lr)
 
 
@@ -205,7 +211,7 @@ def _warn_skipped(opt, steps):
 
 def _loop(steps, before, body, params, name, verbose=False):
     # before(t) sets what changes from step to step and returns the arguments of body, which
-    # runs as a CUDA graph on the GPU
+    # runs as a CUDA graph on a CUDA GPU
     graphs = StepGraphs(body, params) if params[0].is_cuda else None
 
     for t in tqdm(range(steps), name, leave=False, disable=None if verbose else True):
@@ -493,8 +499,7 @@ class Trainer:
         # each mutual edge is held against a random end of its group, or its own where that
         # is its beginning
         i, j = self.mutual
-        u = torch.rand(len(i), dtype=torch.float64, device=self.dev)
-        other = j[self.first + (u * self.count).long()]
+        other = j[self.first + random_below(self.count)]
         self.other.copy_(torch.where(other == i, j, other))
 
         if t % 10 == 0:
@@ -725,6 +730,7 @@ class Trainer:
         cfg, flow, dev, n = self.cfg, self.flow.requires_grad_(False), self.dev, len(x)
         n_tiles = 2 ** round(math.log2(n / (2 * N_REF)))
         i, j, w = fuzzy_graph(dist, idx)
+        x, part, idx, i, j, w = (v.to(dev) for v in (x, part, idx, i, j, w))
         full = copy.copy(self)
         full.n, full.zoom = n, self.zoom.clone()
         full.edges, full.overlap = (i, j, w / w.sum()), heat_overlap(idx, i, j)
@@ -903,7 +909,6 @@ def fit_density(flow, x, steps, lr0, batch=1024, near=1.3, wide=10.0, verbose=Fa
     layers = (flow.dec_in, flow.dec_mean, flow.dec_cov)
     params = [p.requires_grad_(True) for layer in layers for p in layer.parameters()]
     opt, lr = Muon(params), torch.zeros((), device=dev)
-    var = float((flow.axes.sd**2).sum())
     # a tenth of the points stays out
     out, used = torch.randperm(n, device=dev).tensor_split(
         [min(10_000, max(1, n // 10))]
@@ -933,7 +938,7 @@ def fit_density(flow, x, steps, lr0, batch=1024, near=1.3, wide=10.0, verbose=Fa
         law = flow.decode(*at)
         r = residual(rows, law[0])
         # plus the error of the mean as a share of the variance
-        miss = (flow.axes.units(r[:, : flow.n_lead]) ** 2).sum(1).mean() / var
+        miss = (flow.axes.units(r[:, : flow.n_lead]) ** 2).sum(1).mean() / flow.var
         lp = (flow.residual_log_prob(law, r) + law[-1][:, 0]).mean()
         ((torch.logsumexp(height(base), 0) - lp) / flow.d + miss).backward()
         _step(opt, params, lr)
@@ -980,7 +985,10 @@ def train(X, cfg, verbose=False, edges=None):
 
     # fewer rows at a time where they are wide
     chunks = X.split(max(1, min(2**12, 2**25 // X.shape[1])))
-    X = (X if part is None else X[part]).to(cfg.device)
+    # the network trains on cfg.device, in single precision. The rest needs double precision
+    # or decompositions, so without them there the CPU takes it
+    home = exact_device(cfg.device)
+    X = (X if part is None else X[part]).to(home)
     n, tf32 = len(X), torch.backends.cuda.matmul.allow_tf32
     dist, idx = knn_query(X, min(30, n - 1))
     knn = dist[:, :15], idx[:, :15]
@@ -1000,22 +1008,27 @@ def train(X, cfg, verbose=False, edges=None):
 
     start = {"heat": heat, "hinge": hinge}.get(cfg.axes)
     axes = Axes(X, cfg.k, N_LEAD, floor, cfg.pad, start)
-    flow = Flow(axes, cfg.k, cfg.hid, cfg.depth).to(X.device)
+    flow = Flow(axes, cfg.k, cfg.hid, cfg.depth)
+    flow.axes = copy.deepcopy(axes).float()
+    flow.to(cfg.device)
     n_lead = max(N_LEAD, cfg.k)
 
     def coords(m=None):
-        return torch.cat([axes.coords(v.to(cfg.device))[:, :m].float() for v in chunks])
+        return torch.cat([axes.coords(v.to(home))[:, :m].float() for v in chunks])
 
     # the map needs no more of a point than the encoder reads
     x = coords(n_lead) if part is None else coords(n_lead)[part]
     lead = axes.units(x[:, : min(N_LEAD, X.shape[1])])
-    target = Target(X, dist.float(), idx, lead)
     i, j, w = edges or fuzzy_graph(*knn)
+    X, dist, idx, lead, x, i, j, w = (
+        v.to(cfg.device) for v in (X, dist.float(), idx, lead, x, i, j, w / w.sum())
+    )
+    target = Target(X, dist, idx, lead)
     # full fp32 precision gains nothing here
     torch.backends.cuda.matmul.allow_tf32 = True
 
     try:
-        trainer = Trainer(flow, x, target, (i, j, w / w.sum()), cfg)
+        trainer = Trainer(flow, x, target, (i, j, w), cfg)
         # the trainer keeps what it needs of them
         X = x = lead = target = None
         mode = trainer.run(verbose)
@@ -1023,12 +1036,12 @@ def train(X, cfg, verbose=False, edges=None):
         if part is None:
             flow = trainer.flow = trainer.fit_positions()
         else:
-            knn = knn_query(X_all.to(cfg.device), 15)
-            trainer.add_tiles(coords(n_lead), part.to(cfg.device), *knn, verbose)
+            knn = knn_query(X_all.to(home), 15)
+            trainer.add_tiles(coords(n_lead), part, *knn, verbose)
 
         scores = trainer.scores()
         del trainer
-        x = coords()
+        x = coords().to(cfg.device)
 
         with torch.no_grad():
             y = flow.encode(flow.split(x)[0])
@@ -1039,10 +1052,14 @@ def train(X, cfg, verbose=False, edges=None):
                 flow.gap.copy_(gap[gap > 0].median())
 
         fit_density(flow, x, cfg.score_iters, cfg.inverse_lr, verbose=verbose)
+        flow.to(home).axes.double().load_state_dict(axes.state_dict())
     finally:
         torch.backends.cuda.matmul.allow_tf32 = tf32
         # or PyTorch keeps the memory of the fit from other programs
         torch.cuda.empty_cache()
+
+        if home != str(cfg.device):
+            torch.mps.empty_cache()
 
     return flow, scores, mode, *knn
 
@@ -1061,7 +1078,7 @@ def train_flodr(
 ):
     # fits stress_X, or Xp without it, on the given graph. rng and noise_sd are accepted for
     # older code: the seed is cfg.seed, and the density needs no noise
-    dev = cfg.device
+    dev = exact_device(cfg.device)
     X = np.ascontiguousarray(Xp if stress_X is None else stress_X, np.float32)
     X = torch.as_tensor(X, device=dev)
     i, j = (
@@ -1070,7 +1087,7 @@ def train_flodr(
     w = np.ones(len(i)) if w is None else np.asarray(w)
     w = torch.as_tensor(w, dtype=torch.float32, device=dev)
 
-    with reproducible(dev, cfg.threads, not cfg.compile_edges):
+    with reproducible(cfg.device, cfg.threads, not cfg.compile_edges):
         flow = train(X, cfg, progress, (i, j, w))[0].double()
 
         with torch.no_grad():

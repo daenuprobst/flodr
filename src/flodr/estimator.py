@@ -16,7 +16,7 @@ from sklearn.utils.validation import check_is_fitted, validate_data
 
 from . import fidelity
 from .data import find_ab, knn_query
-from .device import default_device, reproducible
+from .device import default_device, exact_device, reproducible
 from .train import TrainConfig, raw_recipe, train
 
 # fast=True: the share of the steps
@@ -62,10 +62,10 @@ class FloDR(ClassNamePrefixFeaturesOutMixin, TransformerMixin, BaseEstimator):
         self.axes = axes
 
     def __sklearn_tags__(self):
-        tags = super().__sklearn_tags__()
+        tags, dev = super().__sklearn_tags__(), self.device or default_device()
         tags.transformer_tags.preserves_dtype = ["float32"]
-        # the compiled CUDA step is not bitwise reproducible
-        tags.non_deterministic = str(self.device or default_device()).startswith("cuda")
+        # neither the compiled CUDA step nor one on MPS is bitwise reproducible
+        tags.non_deterministic = torch.device(dev).type != "cpu"
 
         return tags
 
@@ -83,7 +83,7 @@ class FloDR(ClassNamePrefixFeaturesOutMixin, TransformerMixin, BaseEstimator):
         super().__setstate__(state)
 
         if "flow_" in state:
-            dev = torch.device(self._cfg.device)
+            dev = torch.device(exact_device(self._cfg.device))
             gone = dev.type == "cuda" and (dev.index or 0) >= torch.cuda.device_count()
             self._device = "cpu" if gone else str(dev)
             self.flow_.to(self._device)
@@ -174,7 +174,8 @@ class FloDR(ClassNamePrefixFeaturesOutMixin, TransformerMixin, BaseEstimator):
         cuda = self._device.startswith("cuda")
         self.knn_backend_ = "gpu_exact" if cuda else "cpu_exact"
         # double precision from here on: a cell and its latent then agree to 12 digits, in
-        # any batch
+        # any batch. A model fitted on MPS stays on the CPU for it
+        self._device = exact_device(self._device)
         self.flow_.double()
         z = self.transform_latent(X)
         self.embedding_ = z[:, : cfg.k].astype(np.float32)
@@ -191,7 +192,7 @@ class FloDR(ClassNamePrefixFeaturesOutMixin, TransformerMixin, BaseEstimator):
         self._n_features_out = cfg.k
         bad = int((~np.isfinite(self.embedding_)).any(1).sum())
 
-        # CUDA fits vary between runs, so a refit at the same seed can succeed
+        # GPU fits vary between runs, so a refit at the same seed can succeed
         if bad:
             warnings.warn(
                 f"the fit returned non-finite coordinates for {bad} of {len(X)} points; "

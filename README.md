@@ -10,7 +10,8 @@ interface, like UMAP.
 
 ## Installation
 
-Python 3.11 or newer. Training uses the GPU when PyTorch sees one.
+Python 3.11 or newer. Training uses a CUDA GPU when PyTorch sees one; on an Apple silicon Mac,
+`FloDR(device="mps")` trains on its GPU.
 
 ```bash
 pip install flodr
@@ -55,7 +56,7 @@ viz.landscape(model, X, new=X_new)           # a cut through the map, and new po
 | `max_iter` | `None` | training steps, 1,500 by default and more above 12,800 points |
 | `fast` | `False` | 30 % of the steps, with fewer neighbours kept on large data |
 | `random_state` | `0` | seed |
-| `device` | `None` | the GPU when there is one |
+| `device` | `None` | a CUDA GPU when there is one, otherwise the CPU; `"mps"` for the GPU of an Apple silicon Mac |
 
 `examples/quickstart.ipynb` runs these calls on Fashion-MNIST.
 
@@ -70,6 +71,10 @@ uv run pytest
 
 The documentation is a Starlight site built from `docs/docs/*.md` and the signatures in `src/flodr`:
 `cd docs && npm install && npm run dev`.
+
+## Contributors
+
+[Wendell Pereira](https://github.com/wendelljpereira): training on the GPU of Apple silicon Macs
 
 ## Reproducing the paper
 

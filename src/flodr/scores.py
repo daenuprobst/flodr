@@ -6,7 +6,7 @@ from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 
-from .device import compiled
+from .device import compiled, host, random_below
 
 # neighbours in trustworthiness, continuity and the geodesic graph, and in the lists of true
 # neighbours
@@ -77,7 +77,8 @@ _COMPILED = {}
 
 
 def _over_pairs(fn, rows, refs):
-    # one compiled kernel on the GPU, chunks that fit the cache on the CPU
+    # one compiled kernel on a CUDA GPU, chunks that fit the cache on the CPU, larger ones on
+    # the GPU of a Mac
     if rows[0][0].is_cuda:
         if fn not in _COMPILED:
             _COMPILED[fn] = compiled(fn)
@@ -86,7 +87,7 @@ def _over_pairs(fn, rows, refs):
 
     blocked = refs[-1].dim() > 1
     width = refs[-1].shape[-1] * (rows[0][0].shape[1] if blocked else 1)
-    step = max(1, 2**19 // width)
+    step = max(1, 2 ** (19 if rows[0][0].is_cpu else 24) // width)
 
     def cut(args, s):
         return [
@@ -192,19 +193,19 @@ class PairBlocks:
 
 
 def map_knn(Y, k, block=256, wide=2048):
-    # the k nearest others of every point of a map, exact. On the GPU a block of neighbours
-    # searches the points nearest to its bounding box, and rows that this cannot settle
-    # search all points
+    # the k nearest others of every point of a map, exact. On a CUDA GPU a block of
+    # neighbours searches the points nearest to its bounding box, and rows that this cannot
+    # settle search all points
     n, dim, dev = *Y.shape, Y.device
 
-    if dev.type == "cpu":
-        threads = torch.get_num_threads()
-        idx = cKDTree(Y.numpy()).query(Y.numpy(), k + 1, workers=threads)[1]
+    if not Y.is_cuda:
+        y, threads = Y.cpu().numpy(), torch.get_num_threads()
+        idx = cKDTree(y).query(y, k + 1, workers=threads)[1]
         # self comes first, except among exact copies
         own = idx == np.arange(n)[:, None]
         own[~own.any(1), -1] = True
 
-        return torch.from_numpy(idx[~own].reshape(n, k))
+        return torch.from_numpy(idx[~own].reshape(n, k)).to(dev)
 
     # torch.cdist is too coarse for close points on a wide map with matrix products, and many
     # times slower without
@@ -404,7 +405,7 @@ def rank_loss(d, u, weight=1.0):
 def procrustes(U, V):
     # U centred and rotated onto the centred V
     U, V = U - U.mean(0), V - V.mean(0)
-    A, _, B = torch.linalg.svd(U.T @ V)
+    A, _, B = (v.to(U) for v in torch.linalg.svd(host(U.T @ V)))
 
     return U @ A @ B
 
@@ -412,7 +413,7 @@ def procrustes(U, V):
 def leading_pcs(X, k):
     Xc = X - X.mean(0)
     # float64, as eigh fails in float32 on some small components
-    V = torch.linalg.eigh((Xc.T @ Xc).double())[1][:, -k:].flip(1)
+    V = torch.linalg.eigh(host(Xc.T @ Xc).double())[1][:, -k:].flip(1)
     P = Xc @ V.to(Xc)
 
     return torch.nn.functional.pad(P, (0, k - P.shape[1]))
@@ -421,13 +422,13 @@ def leading_pcs(X, k):
 def landmark_mds(G, src, k):
     # classical scaling of the sources src from their distances G to all points, the others
     # placed by their distances to them
-    D = G.double() ** 2
+    D, src = host(G).double() ** 2, host(src)
     L = (D[:, src] + D[:, src].T) / 2
     mean = L.mean(0)
     ev, V = torch.linalg.eigh(-0.5 * (L - mean - mean[:, None] + mean.mean()))
     V = V[:, -k:] / ev[-k:].clamp_min(1e-30).sqrt()
 
-    return (-0.5 * (D - mean[:, None]).T @ V).float()
+    return (-0.5 * (D - mean[:, None]).T @ V).to(G)
 
 
 class Target:
@@ -445,7 +446,7 @@ class Target:
 
         # n points span at most n dimensions
         if X.shape[1] > n:
-            self.X_full = torch.linalg.qr(self.X_full.T, mode="r").R.T
+            self.X_full = torch.linalg.qr(host(self.X_full.T), mode="r").R.T.to(X)
 
         self.X = X_lead if X.shape[1] > 512 else self.X_full
         # a point that is no other's neighbour joins nothing: it keeps its first edge only
@@ -490,9 +491,8 @@ class Target:
         # a random point of the same component for each i
         size = torch.bincount(comp, minlength=len(self.comp_size))
         first = size.cumsum(0) - size
-        u = torch.rand(POOL, device=comp.device, dtype=torch.float64)
 
-        return comp.argsort().int()[first[comp[i]] + (u * size[comp[i]]).long()]
+        return comp.argsort().int()[first[comp[i]] + random_below(size[comp[i]])]
 
     def _init_pools(self):
         dev, n, at, src = self.X.device, self.n, self.at, self.src

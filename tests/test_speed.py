@@ -152,7 +152,10 @@ def test_fit_restores_threads_and_determinism(monkeypatch):
     monkeypatch.setenv("OMP_NUM_THREADS", "1")
     assert fdev.default_threads() == 1
     monkeypatch.delenv("OMP_NUM_THREADS")
-    assert fdev.default_threads() <= len(os.sched_getaffinity(0))
+
+    # macOS has no affinity
+    if hasattr(os, "sched_getaffinity"):
+        assert fdev.default_threads() <= len(os.sched_getaffinity(0))
 
 
 def short_gpu(**adv):

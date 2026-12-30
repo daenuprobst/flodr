@@ -35,6 +35,25 @@ def default_device() -> str:
     return "cuda" if torch.cuda.is_available() else "cpu"
 
 
+def exact_device(device):
+    # where double precision runs: Metal, the GPU of Apple silicon, has none
+    return "cpu" if str(device).startswith("mps") else str(device)
+
+
+def host(v):
+    # Metal lacks most matrix decompositions as well
+    return v.to(exact_device(v.device))
+
+
+def random_below(size):
+    # a random whole number below each size; in single precision u * size can round up to it
+    dev = size.device
+    kind = torch.float64 if exact_device(dev) == str(dev) else torch.float32
+    u = torch.rand(size.shape, dtype=kind, device=dev)
+
+    return torch.minimum((u * size).long(), size - 1)
+
+
 @functools.lru_cache(maxsize=8)
 def native_bf16(device=None) -> bool:
     if str(device or default_device()).startswith("cuda"):
@@ -91,11 +110,11 @@ def default_threads():
 
 @contextlib.contextmanager
 def reproducible(device, threads=None, exact=False):
-    # a CPU fit repeats bit for bit, a GPU fit only when exact, as its compiled kernels sum
-    # in a varying order
-    cuda = torch.device(device).type == "cuda"
+    # a CPU fit repeats bit for bit, a CUDA fit only when exact, as its compiled kernels sum
+    # in a varying order, and an MPS fit never
+    gpu = torch.device(device).type != "cpu"
 
-    if cuda and not exact:
+    if gpu and not exact:
         yield
         return
 
@@ -107,7 +126,7 @@ def reproducible(device, threads=None, exact=False):
     )
     torch.use_deterministic_algorithms(True, warn_only=True)
 
-    if not cuda:
+    if not gpu:
         torch.set_num_threads(threads or default_threads())
 
     try:

@@ -3,6 +3,8 @@ import math
 import torch
 from torch.utils.checkpoint import checkpoint
 
+from .device import host
+
 # leading coordinates the network reads and models, and the rank of the residual's
 # covariance beside its diagonal
 N_LEAD, RANK = 256, 8
@@ -22,6 +24,8 @@ class Flow(torch.nn.Module):
         super().__init__()
         self.axes, self.d, self.k = axes, len(axes.sd) + axes.n_pad, k
         self.n_lead = min(N_LEAD, self.d - k)
+        # the variance of the data
+        self.var = float((axes.sd**2).sum())
         # a fresh unit of the first layer sees unit variance
         var = float((axes.sd[: self.n_lead] ** 2).sum())
         self.register_buffer("in_scale", torch.tensor((3 * self.n_lead / var) ** 0.5))
@@ -80,6 +84,9 @@ class Flow(torch.nn.Module):
     def widened(self, hid, feats, far_nn):
         # the same function with more hidden units, which nothing reads at first
         flow = Flow(self.axes, self.k, hid, len(self.trunk) + 1).to(feats.device)
+        # axes may have been cut to single precision by now
+        flow.in_scale.copy_(self.in_scale)
+        flow.var = self.var
         flow.init_scales(feats, feats[far_nn])
         layers = (self.enc_in, *self.trunk, self.enc_out)
 
@@ -242,12 +249,14 @@ class Flow(torch.nn.Module):
         log_sd, M = self.covariance(law, r.shape[1])
         s = r * torch.exp(-log_sd)
         eye = torch.eye(RANK, dtype=M.dtype, device=M.device)
-        L = torch.linalg.cholesky_ex(eye + M @ M.mT).L
-        u = torch.linalg.solve_triangular(L, M @ s[:, : self.n_lead, None], upper=False)
-        q = (s**2).sum(1) - (u**2).sum((1, 2))
+        # on the host, as Metal solves small systems one at a time
+        L = torch.linalg.cholesky_ex(host(eye + M @ M.mT)).L
+        v = host(M @ s[:, : self.n_lead, None])
+        u = torch.linalg.solve_triangular(L, v, upper=False)
+        q = (s**2).sum(1) - (u**2).sum((1, 2)).to(s)
         n = self.d - self.k
         logdet = log_sd.sum(1) + (n - r.shape[1]) * log_sd[:, -1]
-        logdet = logdet + L.diagonal(dim1=1, dim2=2).log().sum(1)
+        logdet = logdet + L.diagonal(dim1=1, dim2=2).log().sum(1).to(s)
 
         return q, -logdet - n / 2 * math.log(2 * math.pi)
 

@@ -6,7 +6,7 @@ from scipy.optimize import curve_fit
 from scipy.sparse import coo_matrix
 from sklearn.decomposition import PCA
 
-from .device import default_device
+from .device import default_device, exact_device
 
 # leading axes the start plane is chosen in
 N_HEAD = 50
@@ -169,7 +169,7 @@ def raw_coords(X, n_components=50, seed=0):
 
 def knn_search(Xp, k, exact=None, device=None, info=None):
     # always exact, exact=False is accepted for older code
-    dev = torch.device(device or default_device())
+    dev = torch.device(exact_device(device or default_device()))
     dist, idx = knn_query(_tensor(Xp, dev), k)
 
     if info is not None:

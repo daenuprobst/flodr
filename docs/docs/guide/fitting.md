@@ -38,7 +38,7 @@ instead of 0.32.
 | `max_iter` | `None` | training steps of parts 2 and 3, 1,500 by default and more above 12,800 points; the other parts scale with it |
 | `fast` | `False` | 30 % of the steps, see [Fast fits](#fast-fits) |
 | `random_state` | `0` | seed; `None` draws one |
-| `device` | `None` | the GPU when PyTorch sees one, else the CPU |
+| `device` | `None` | a CUDA GPU when PyTorch sees one, else the CPU; `"mps"` for the GPU of an Apple silicon Mac |
 | `verbose` | `True` | progress bar |
 | `advanced` | `None` | dict of [`TrainConfig`](../api/training.md) overrides, e.g. `{"pad": 0}` |
 
@@ -94,4 +94,4 @@ logarithms) rises from 0.52 to 0.91, and recall@15 falls from 0.319 to 0.290.
 
 On the CPU a seed reproduces a fit exactly, with the same number of threads. On CUDA it does with
 `advanced={"compile_edges": False}`, which takes two and a half times as long on 2,000 points and five times as long on
-20,000. If a CUDA fit returns non-finite coordinates (it warns), refit.
+20,000. On an Apple silicon GPU it does not. If a GPU fit returns non-finite coordinates (it warns), refit.
