@@ -12,9 +12,9 @@ to the 60,000 Fashion-MNIST training images, as 50 standardised principal compon
 about three minutes with a GPU.
 
 ```
-transform: 10000 images in 5 ms, 75.0% agree
-transform_opt: 10000 images in 531 ms, 82.2% agree
-log density median -53.6, coverage: undecided
+transform: 10000 images in 5 ms, 74.6% agree
+transform_opt: 10000 images in 159 ms, 82.2% agree
+log density median -53.8, coverage: undecided
 ```
 
 ![60,000 Fashion-MNIST images on a FloDR map, and images decoded on a grid over it](../images/fashion_map.png)

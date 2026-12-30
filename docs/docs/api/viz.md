@@ -25,7 +25,7 @@ flodr.viz.save
 | `plot_paths` | paths over a map; `ends` names their ends, `far` dashes steps far from the training points |
 | `plot_band` | a value decoded along a path, with its band |
 | `plot_audit` | the result of `flodr.audit`: the labels and the hidden information |
-| `landscape` | a cut through the map: how many points live along it, what they are like, and new points that do not belong; returns the figure, `width` in mm |
+| `landscape` | a cut through the map: how many points live along it, what they are like, and where groups of new points landed; returns the figure, `width` in mm |
 | `palette` | a colour per label, tab10 for up to ten labels, else tab20 |
 | `frame` | sets a square 1:1 window around the map |
 | `save` | saves with tight bounds |

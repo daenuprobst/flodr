@@ -1,4 +1,4 @@
-from itertools import combinations, permutations
+from itertools import combinations, cycle, permutations
 from textwrap import fill
 from types import SimpleNamespace
 
@@ -21,14 +21,14 @@ from scipy.spatial.distance import cdist, squareform
 from scipy.special import logsumexp
 from scipy.stats import chi2
 
-# ground and columns from low to high; odd is for the rows that do not belong
+# ground and columns from low to high; new is for new rows, a colour per group
 WHITE = dict(
     page="#ffffff",
     ink="#000000",
     point="#7d86e0",
     ground=["#8f97ea", "#2b2f8f"],
     column=["#e2e5f8", "#8f98e8", "#4a4cc0", "#1d1470"],
-    odd="#b5005a",
+    new=["#b5005a", "#6a1fb0", "#a86a00"],
 )
 DARK = dict(
     page="#0c0a1d",
@@ -36,11 +36,11 @@ DARK = dict(
     point="#5157c9",
     ground=["#2a2f9e", "#5b7bff"],
     column=["#191745", "#2f3fc0", "#7482ff", "#d3d8ff"],
-    odd="#fb54a5",
+    new=["#fb54a5", "#8f7bff", "#c98500"],
 )
 # rows the cut and the ground are made from, bins along the cut, log10 of 1 in 20, heights
-# of the ground and of the sky in mm
-MAX_ROWS, BINS, LINE, GROUND, SKY = 20_000, 400, np.log10(0.05), 13, 16
+# of the ground, of the ground of new rows and of the sky in mm
+MAX_ROWS, BINS, LINE, GROUND, NEW, SKY = 20_000, 400, np.log10(0.05), 13, 8, 16
 
 
 def _misfit(model, X):
@@ -190,20 +190,23 @@ def _cut(Y, R, groups, tree, gap):
     return P, np.interp(np.arange(len(P)), knots, s), lived, names
 
 
-def _strangers(model, held, new):
-    # the rows of held and new that are rarer than 1 in 20 where they landed. Every second
-    # row of held sets the scale of the law, the others are counted
+def _placed(model, held, new, colours):
+    # where the rows of held and of each group of new land, and which are rarer than 1 in 20
+    # there. Every second row of held sets the scale of the law, the others are counted
     flow, scale, out = model.flow_, 1.0, []
     grid = np.linspace(-20, 40, 2001)
 
-    for X, what, fresh in ((held, "kept-out rows", False), (new, "new rows", True)):
-        if X is None:
-            continue
+    def named(X, what):
+        return [] if X is None else [*(X if isinstance(X, dict) else {what: X}).items()]
 
-        if isinstance(X, dict):
-            what, X = next(iter(X.items()))
+    groups = [(*g, colours["ink"], False) for g in named(held, "kept-out rows")[:1]]
+    groups += [
+        (*g, c, True) for g, c in zip(named(new, "new rows"), cycle(colours["new"]))
+    ]
 
+    for what, X, colour, fresh in groups:
         Y, q = _misfit(model, X)
+        land = Y
         X = np.asarray(X)
 
         if not fresh:
@@ -215,7 +218,14 @@ def _strangers(model, held, new):
         rare = p < LINE
         out.append(
             SimpleNamespace(
-                what=what, fresh=fresh, n=len(p), Y=Y[rare], p=p[rare], X=X[rare]
+                what=what,
+                colour=colour,
+                fresh=fresh,
+                land=land,
+                n=len(p),
+                Y=Y[rare],
+                p=p[rare],
+                X=X[rare],
             )
         )
 
@@ -279,13 +289,13 @@ class _Page:
 
         return self.ax.imshow(img, extent=box, aspect="auto", cmap=cmap, **kw)
 
-    def odd(self, x, y, fresh, **kw):
+    def odd(self, x, y, g, **kw):
         # filled for new rows, hollow for kept-out ones
-        page, odd = self.colours["page"], self.colours["odd"]
-        look = dict(s=3.5, fc=page, ec=odd, lw=0.5)
+        page = self.colours["page"]
+        look = dict(s=3.5, fc=page, ec=g.colour, lw=0.5)
 
-        if fresh:
-            look = dict(s=4.5, fc=odd, ec=page, lw=0.3)
+        if g.fresh:
+            look = dict(s=4.5, fc=g.colour, ec=page, lw=0.3)
 
         self.ax.scatter(x, y, **look, **kw)
 
@@ -294,7 +304,7 @@ def _tick(top, n):
     return MaxNLocator(n, steps=(1, 2, 5, 10)).tick_values(0, top)[1]
 
 
-def _draw_map(page, window, Y, P, s, marks, strangers):
+def _draw_map(page, window, Y, P, s, marks, groups):
     # the cut on the map, with its marks where they hide the least
     ax, ink, bg = page.ax, page.colours["ink"], page.colours["page"]
     low, high = np.percentile(Y, (0.5, 99.5), axis=0)
@@ -308,13 +318,16 @@ def _draw_map(page, window, Y, P, s, marks, strangers):
 
         return v[((v > window[0]) & (v < window[1])).all(1)]
 
-    points, line, odd = seen(Y), placed(P), [seen(g.Y) for g in strangers]
-    size = np.clip(5000 / len(Y), 0.15, 1.3)
-    ax.scatter(*points.T, s=size, c=page.colours["point"], lw=0, rasterized=True)
+    points, line, odd = seen(Y), placed(P), [seen(g.Y) for g in groups]
+    kw = dict(s=np.clip(5000 / len(Y), 0.15, 1.3), lw=0, rasterized=True)
+    ax.scatter(*points.T, c=page.colours["point"], **kw)
     ax.plot(*line.T, color=ink, lw=0.8, solid_capstyle="round", zorder=4)
 
-    for v, g in zip(odd, strangers):
-        page.odd(*v.T, g.fresh, zorder=6 + g.fresh)
+    for v, g in zip(odd, groups):
+        page.odd(*v.T, g, zorder=6 + g.fresh)
+
+        if g.fresh:
+            ax.scatter(*seen(g.land).T, c=g.colour, **kw)
 
     layers = [(1 / len(points), points), (0.1, line), *((1, v) for v in odd)]
     angle = np.arange(12) * np.pi / 6
@@ -355,9 +368,9 @@ def landscape(
 ):
     # a cut through the map over the middles of all groups. X: what to show, a row per fitted
     # row, a table or images as (rows, height, width). new, held: rows as the model takes
-    # them, or {"what they are": rows}; held set the line that 1 in 20 crosses by chance,
-    # without them it is the model's own. names: of the columns, or {unit: names}. groups: a
-    # label per fitted row, None for the hills of the density
+    # them, or {"what they are": rows}, for new one or more groups; held set the line that 1
+    # in 20 crosses by chance, without them it is the model's own. names: of the columns, or
+    # {unit: names}. groups: a label per fitted row, None for the hills of the density
     flow, Y_all = model.flow_, np.asarray(model.embedding_, float)
     page = _Page(width, DARK if dark else WHITE)
     ink, row = page.colours["ink"], page.row
@@ -380,18 +393,30 @@ def landscape(
         g = np.asarray(groups)[some].astype(str)
 
     P, s, lived, kinds = _cut(Y, R, g, tree, float(flow.gap))
-    strangers, end = _strangers(model, held, new), s[-1]
+    placed, end = _placed(model, held, new, page.colours), s[-1]
+    way, on = cKDTree(P[lived]), np.isin(g, kinds)
 
     # every row of the groups on the cut stands at the point of it that is nearest
-    on = np.isin(g, kinds)
+    def stands(Y):
+        at = s[lived][way.query(Y)[1]]
+        i = np.minimum(at / end * BINS, BINS - 1).astype(int)
+        shape = (BINS, len(Y))
+
+        return at, coo_matrix((np.ones(len(Y)), (i, np.arange(len(Y)))), shape).tocsr()
+
+    def blur(v):
+        return gaussian_filter1d(v, BINS / 90, axis=0, mode="constant")
+
+    # so does a new row whose nearest fitted row is of one of these groups
+    for v in placed:
+        near = v.land[on[tree.query(v.land)[1]]]
+        v.many = blur(stands(near)[1] @ np.ones(len(near))) / len(v.land)
+
     Y, R, g = Y[on], R[on], g[on]
-    stand = s[lived][cKDTree(P[lived]).query(Y)[1]]
-    at = np.minimum(stand / end * BINS, BINS - 1).astype(int)
-    bins = coo_matrix((np.ones(len(Y)), (at, np.arange(len(Y)))), shape=(BINS, len(Y)))
-    bins = bins.tocsr()
+    stand, bins = stands(Y)
 
     def smooth(v):
-        return gaussian_filter1d(bins @ v, BINS / 90, axis=0, mode="constant")
+        return blur(bins @ v)
 
     x, many = (np.arange(BINS) + 0.5) * end / BINS, smooth(np.ones(len(Y)))
     here = (np.interp(x, s, lived.astype(float)) > 0.5) & (many > 0.05)
@@ -421,17 +446,19 @@ def landscape(
     left, over = (
         (0.36 * width, 0) if page.big else (0, width * np.clip(ratio, 0.45, 0.6))
     )
-    x0 = left + max(map(page.length, [*labels, "1 in 1000", "as rare as"])) + 2
+    fresh = [v for v in placed if v.fresh]
+    sides = [f"{fill(v.what, 14)}\n{len(v.land):,} rows" for v in fresh]
+    x0 = left + max(map(page.length, [*labels, *sides, "1 in 1000", "as rare as"])) + 2
     wide = width - x0 - right
     tall = wide / round(wide / 5.6) if pictures else row
     rows = 3 if pictures else len(labels)
-    soil = 3.2 * row + rows * tall
+    soil = 3.2 * row + rows * tall + len(fresh) * (NEW + 1.5)
     sky = soil + GROUND + 3.4 * row
     air = SKY + tall
     H = sky + over
 
-    if strangers:
-        H += air + 2 + len(strangers) * row
+    if placed:
+        H += air + 2 + len(placed) * row
 
     page.open(H)
     ax, marks = page.ax, np.arange(0, end, _tick(end, 8))
@@ -440,7 +467,7 @@ def landscape(
     if over:
         window = [[1, H - over + 2], [width - 1, H - 1]]
 
-    _draw_map(page, np.array(window), Y_all, P, s, marks, strangers)
+    _draw_map(page, np.array(window), Y_all, P, s, marks, placed)
 
     def to_page(v):
         return x0 + np.asarray(v) / end * wide
@@ -517,8 +544,24 @@ def landscape(
         if b - a > page.length("empty") + 2:
             page.write("empty", x0 + (a + b) / 2, soil - rows * tall / 2)
 
-    # the axis
+    # the ground of each group of new rows, with the outline of the kept-out ones
     foot = soil - rows * tall - (0.8 if pictures else 0.2)
+    kept = [v.many for v in placed if not v.fresh]
+
+    for v, side in zip(fresh, sides):
+        foot -= NEW + 1.5
+        high = NEW / max(1e-12, *(q[here].max() for q in (v.many, *kept)))
+        up = foot + np.where(here, v.many, np.nan) * high
+        ax.fill_between(to_page(x), foot, up, fc=v.colour, lw=0)
+
+        for q in kept:
+            up = foot + np.where(here, q, np.nan) * high
+            ax.plot(to_page(x), up, color=ink, lw=0.5)
+
+        ax.plot([x0, x0 + wide], [foot] * 2, color=ink, lw=0.5)
+        page.write(side, x0 - 1, foot + NEW / 2, -1)
+
+    # the axis
     base, text = (
         foot - 0.9 - 1.6 * row,
         f"distance in {unit or 'the data'} along the way",
@@ -534,8 +577,8 @@ def landscape(
         ax.plot([to_page(v)] * 2, [foot, foot - 0.7], color=ink, lw=0.5)
         page.write(f"{v:g}", to_page(v), foot - 0.9 - row / 2)
 
-    if strangers:
-        _draw_sky(page, strangers, P, to_page(s), x0, wide, sky, tall, shape)
+    if placed:
+        _draw_sky(page, placed, P, to_page(s), x0, wide, sky, tall, shape)
 
     ax.set(xlim=(0, width), ylim=(0, H))
     ax.set_axis_off()
@@ -543,11 +586,11 @@ def landscape(
     return page.fig
 
 
-def _draw_sky(page, strangers, P, at, x0, wide, sky, tall, shape):
+def _draw_sky(page, groups, P, at, x0, wide, sky, tall, shape):
     # from the line of 1 in 20 up to the rarest rows, with a triangle for those beyond
-    ax, row, odd = page.ax, page.row, page.colours["odd"]
+    ax, row = page.ax, page.row
     ink, point = page.colours["ink"], page.colours["point"]
-    tops = [np.quantile(-g.p, 0.98, method="higher") for g in strangers if len(g.p)]
+    tops = [np.quantile(-g.p, 0.98, method="higher") for g in groups if len(g.p)]
     ceiling = max([2.2, *tops])
     half = 0.45 * tall
 
@@ -567,7 +610,7 @@ def _draw_sky(page, strangers, P, at, x0, wide, sky, tall, shape):
         ax.plot([x0, x0 + wide], [up(-e)] * 2, color=point, lw=0.25, zorder=0)
         page.write(text, x0 - 1, up(-e), -1)
 
-    for q, g in enumerate(strangers[::-1]):
+    for q, g in enumerate(sorted(groups, key=lambda g: not g.fresh)):
         x, y, beyond = at[cKDTree(P).query(g.Y)[1]], up(g.p), g.p < -ceiling
         dots = np.ones(len(g.p), bool)
         pictures = len(shape) == 2 and g.X.size == len(g.p) * np.prod(shape)
@@ -582,20 +625,20 @@ def _draw_sky(page, strangers, P, at, x0, wide, sky, tall, shape):
                 if x[i] > x0 + half and not beyond[i]:
                     dots[i] = False
                     box = (x[i] - half, x[i] + half, y[i], y[i] + 2 * half)
-                    ramp = [(*to_rgb(odd), 0), odd]
+                    ramp = [(*to_rgb(g.colour), 0), g.colour]
                     page.image(g.X[i].reshape(shape), box, ramp, zorder=8)
 
-        ax.vlines(x, sky, y, color=odd, lw=0.35, zorder=5 + g.fresh)
+        ax.vlines(x, sky, y, color=g.colour, lw=0.35, zorder=5 + g.fresh)
 
         for mask, marker in ((~beyond & dots, "o"), (beyond, "^")):
-            page.odd(x[mask], y[mask], g.fresh, marker=marker, zorder=6 + g.fresh)
+            page.odd(x[mask], y[mask], g, marker=marker, zorder=6 + g.fresh)
 
-        y = sky + SKY + tall + 1.5 + (len(strangers) - q - 0.5) * row
+        y = sky + SKY + tall + 1.5 + (len(groups) - q - 0.5) * row
         text = "don't belong where they landed"
 
         if not g.fresh:
             text = f"cross the line, {0.05 * g.n:.0f} expected by chance"
 
-        page.odd(x0 + 0.7, y, g.fresh)
+        page.odd(x0 + 0.7, y, g)
         text = f"{len(g.p):,} of {g.n:,} {g.what} {text}"
         page.write(text, x0 + 2, y, 1, "bold" if g.fresh else "normal")

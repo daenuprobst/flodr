@@ -30,13 +30,14 @@ which use `flodr.viz` throughout.
 
 `landscape` cuts through the map along a path over the middles of all groups. The ground shows how many points live
 along the cut and the strip below what they are like, their columns or, for images, the images themselves. New points
-that do not belong where they landed stand in the sky, the rarer the higher.
+that do not belong where they landed stand in the sky, the rarer the higher. Below the strip each group of new points
+has a ground of its own, and the line over it is the ground of the kept-out points.
 
 ```python
 fig = viz.landscape(
     model,
     images,                       # what to show, a row per fitted point: a table or (n, height, width) images
-    new={"handwritten digits": X_new},
+    new={"handwritten digits": X_new},    # one or more groups
     held=X_test,                  # sets the line that 1 in 20 points crosses by chance
     groups=labels,
 )
@@ -44,6 +45,6 @@ fig = viz.landscape(
 
 ![A cut through the Fashion-MNIST map, with handwritten digits in the sky](../images/fashion_landscape.png)
 
-A walk from the bags through the garments to the shoes. No image lies between the trousers and the sneakers, so the
-ground is empty there. 40 of 60 handwritten digits do not belong where they landed. Of the 5,000 kept-out images 258
-cross the line, 250 are expected to by chance.
+A walk from the bags through the garments to the shoes. Most of the 60 handwritten digits landed between the trousers
+and the sneakers, and 42 of them do not belong there. Of the 5,000 kept-out images 269 cross the line, 250 are expected
+to by chance.

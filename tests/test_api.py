@@ -13,6 +13,7 @@ import numpy as np
 import pandas as pd
 import pytest
 import torch
+from matplotlib.collections import PolyCollection
 from sklearn.base import clone
 from sklearn.exceptions import NotFittedError
 from sklearn.model_selection import GridSearchCV
@@ -494,11 +495,21 @@ def test_modules_come_with_the_package():
 
 @pytest.mark.filterwarnings("ignore")
 def test_landscape(fitted):
-    # rows unlike the fitted ones stand in the sky
+    # rows unlike the fitted ones stand in the sky, and each group of new rows has a ground
+    # of its own, whose top is under the name of the blob it was taken from
     m, X, lab = fitted
     matplotlib.use("Agg")
     noise = np.random.default_rng(1).normal(size=(20, X.shape[1]))
     new = {"strangers": (20 * noise).astype(np.float32)}
-    fig = viz.landscape(m, X, new=new, groups=lab)
-    assert any("20 of 20 strangers" in t.get_text() for t in fig.axes[0].texts)
+    new |= {f"more of {c}": X[lab == c] for c in (0, 2)}
+    names = np.array(["blob 0", "blob 1", "blob 2", "blob 3"])[lab]
+    fig = viz.landscape(m, X, new=new, held=X[::2], groups=names)
+    at = {t.get_text(): t.get_position()[0] for t in fig.axes[0].texts}
+    assert any("20 of 20 strangers" in t for t in at)
+    fills = [c for c in fig.axes[0].collections if isinstance(c, PolyCollection)]
+
+    for c, ground in zip((0, 2), fills[-2:]):
+        x, y = np.concatenate([p.vertices for p in ground.get_paths()]).T
+        assert abs(x[y.argmax()] - at[f"blob {c}"]) < 5
+
     plt.close(fig)
