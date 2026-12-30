@@ -1,5 +1,5 @@
 ---
-title: FloDR
+title: Documentation
 ---
 
 FloDR is a dimensionality reduction method built on one invertible network. The first `n_components` of its outputs

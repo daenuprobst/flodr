@@ -1,0 +1,4 @@
+TeX Gyre Heros, version 2.004, cut down to the Latin alphabets
+Copyright 2006, 2009 for TeX Gyre extensions by B. Jackowski and J.M. Nowacki (on behalf of TeX users groups),
+based on URW Nimbus Sans L, copyright 1999 by (URW)++ Design & Development
+GUST Font License: http://tug.org/fonts/licenses/GUST-FONT-LICENSE.txt
