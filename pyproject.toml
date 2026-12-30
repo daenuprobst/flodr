@@ -1,7 +1,7 @@
 [project]
 name = "flodr"
-version = "0.3.0"
-description = "FloDR: exactly invertible dimensionality reduction built on a normalizing flow"
+version = "0.4.0"
+description = "FloDR: exactly invertible dimensionality reduction with one network"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { file = "LICENSE" }
